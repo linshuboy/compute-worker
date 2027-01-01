@@ -145,6 +145,9 @@ class WorkerTest(unittest.TestCase):
             self.assertTrue(all(call.args == ("tailscale", "status", "--json") for call in run.call_args_list))
 
     def test_first_install_persists_cluster_identity_before_downloading(self):
+        mock_chown = patch.object(worker.os, "chown")
+        mock_chown.start()
+        self.addCleanup(mock_chown.stop)
         with tempfile.TemporaryDirectory() as directory, patch.object(worker, "ROOT", Path(directory) / "worker"), \
                 patch.object(worker, "PACKAGE", Path(worker.__file__).parent), patch.object(worker, "bootstrap", return_value="test"), patch.object(worker, "remove"), \
                 patch.object(worker, "download", side_effect=RuntimeError("offline")):

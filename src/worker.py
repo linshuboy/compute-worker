@@ -27,6 +27,8 @@ SYSTEM = Path("/etc/systemd/system")
 PROXY = Path("/usr/lib/systemd/systemd-socket-proxyd")
 CRI = f"{RUN}/containerd.sock"
 NETWORK = "cluster-elastic-network.service"
+PEER_PATH = "compute-worker-peers.path"
+PEER_UNIT = "compute-worker-peers.service"
 MOUNTS = "cluster-elastic-mounts.service"
 RUNTIME = "cluster-elastic-containerd.service"
 SOCKET = "cluster-elastic-api.socket"
@@ -158,7 +160,7 @@ def preview(req):
                  Path("/var/lib/cilium"), Path("/var/lib/juicefs"), Path("/run/juicefs-csi")]:
         if path.is_symlink() or path.exists() and (not path.is_dir() or any(path.iterdir()) or path == RUN):
             conflicts.append(f"已有路径 {path}")
-    for unit in [NETWORK, SLICE, MOUNTS, KUBELET, RUNTIME, API, SOCKET, "kubelet.service"]:
+    for unit in [NETWORK, PEER_PATH, PEER_UNIT, SLICE, MOUNTS, KUBELET, RUNTIME, API, SOCKET, "kubelet.service"]:
         if (run("systemctl", "show", "-p", "FragmentPath", "--value", unit)
                 or run("systemctl", "show", "-p", "ActiveState", "--value", unit) != "inactive"):
             conflicts.append(f"已有 systemd 单元 {unit}")
@@ -239,6 +241,64 @@ def prepare_mounts():
     run("mount", "-o", "remount,bind,ro", "/etc/resolv.conf")
 
 
+def prepare_peer_events():
+    # The unprivileged notifier can only write the request file. It cannot
+    # replace files, create links or provide policy to the host.
+    events = ROOT / "peer-events"
+    events.mkdir()
+    events.chmod(0o755)
+    write(events / "request", "", 0o620)
+    os.chown(events / "request", 0, 65532)
+    write(events / "applied", "", 0o644)
+
+
+def peer_units():
+    return {
+        PEER_PATH: f"""[Unit]
+After={NETWORK}
+PartOf={NETWORK}
+[Path]
+PathChanged={ROOT}/peer-events/request
+[Install]
+WantedBy={KUBELET}
+""",
+        PEER_UNIT: f"""[Unit]
+Requires={NETWORK}
+After={NETWORK}
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -IB {PACKAGE}/worker.py peers
+""",
+    }
+
+
+def refresh_peers():
+    # The notification carries no data or authority. The Job references this
+    # ConfigMap so the Node authorizer permits a scoped read with kubelet TLS.
+    state = json.loads((ROOT / "state.json").read_text())
+    local = json.loads(run("tailscale", "status", "--json"))["Self"]
+    if local["ID"] != state["nodeId"] or state["nodeIP"] not in local["TailscaleIPs"]:
+        raise RuntimeError("工作节点的 Tailscale 身份或地址已变化")
+    cert = ROOT / "pki/kubelet-client-current.pem"
+    data = json.loads(run("ip", "netns", "exec", network.NS,
+                          "curl", "-q", "-fsS", "--noproxy", "*", "--max-time", "12",
+                          "--cert", cert, "--key", cert, "--cacert", ROOT / "ca.crt",
+                          "https://127.0.0.1:7445/api/v1/namespaces/kube-system/configmaps/compute-worker-peers"))
+    raw = data["data"]["nodes"]
+    members = json.loads(raw)
+    if members.get(state["nodeName"]) != state["nodeIP"]:
+        raise RuntimeError("工作节点与集群成员清单不符")
+    cfg = json.loads((ROOT / "network.json").read_text())
+    peers = [p for p in cfg["peers"] if p["internalIP"] != p["tailnetIP"]]
+    peers.extend(dict(internalIP=ip, tailnetIP=ip) for name, ip in members.items() if name != state["nodeName"])
+    network.network_update_peers(dict(nodeIP=state["nodeIP"], peers=peers))
+    # Never open a Pod-supplied path as root. Publish only the acknowledged digest.
+    with tempfile.NamedTemporaryFile(dir=ROOT, delete=False) as ack:
+        ack.write(hashlib.sha256(raw.encode()).hexdigest().encode())
+    os.chmod(ack.name, 0o644)
+    os.replace(ack.name, ROOT / "peer-events/applied")
+
+
 def units(req):
     net = f"Requires={NETWORK}\nAfter={NETWORK}"
     ns = "NetworkNamespacePath=/run/netns/compute-worker"
@@ -260,6 +320,7 @@ RestartSec=5
     if req["gpu"]:
         labels += ",compute.cluster.io/gpu=true"
     return {
+        **peer_units(),
         SLICE: f"""[Unit]
 Description=Elastic Kubernetes pods
 [Slice]
@@ -351,6 +412,7 @@ def install(req, info):
              "purpose": req["purpose"], "units": [], "dirs": [], "kernel": {}, "network": False, "runtime": False}
     save(state)
     try:
+        prepare_peer_events()
         for name in ["cdi", *BINDINGS]:
             (ROOT / name).mkdir()
         stage(ROOT, req["purpose"])
@@ -379,7 +441,7 @@ def install(req, info):
         state["kernel"] = kernel_changes(req["purpose"])
         state["runtime"] = True
         save(state)
-        run("systemctl", "enable", "--now", KUBELET)
+        run("systemctl", "enable", "--now", KUBELET, PEER_PATH)
         wait_certificate()
         (ROOT / "bootstrap").unlink()
     except Exception as failure:
@@ -410,6 +472,8 @@ def installed_worker(req):
 def remove(req):
     state = installed_worker(req)
     installed = state["units"]
+    if PEER_PATH in installed:
+        run("systemctl", "disable", "--now", PEER_PATH)
     if KUBELET in installed:
         run("systemctl", "disable", "--now", KUBELET)
     if state["runtime"]:
@@ -517,7 +581,9 @@ def main():
     try:
         if os.geteuid() != 0:
             raise RuntimeError("Linux 工作节点操作需要 root 权限")
-        if sys.argv[1:] == ["mounts"]:
+        if sys.argv[1:] == ["peers"]:
+            refresh_peers()
+        elif sys.argv[1:] == ["mounts"]:
             prepare_mounts()
         else:
             lock = os.open("/run", os.O_RDONLY | os.O_DIRECTORY)

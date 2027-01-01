@@ -7,7 +7,7 @@ A small Debian package for enrolling a Linux server or workstation as an externa
 - Debian or Ubuntu on Linux amd64, systemd, cgroup v2 with swap accounting, IPv4 forwarding already enabled and an active tailscale0 interface.
 - The cluster must have compatible Cilium VXLAN networking, reachable Tailscale peers on the permanent nodes, a working bootstrap and certificate approval flow, and access controls for external workers. This tool does not configure the control plane.
 - Optional NVIDIA GPU support requires a working host driver, NVML, the NVIDIA CDI hook and a device plugin in the cluster.
-- Use trusted nodes and a trusted cluster. Enrollment runs as root, creates systemd units, a dedicated veth and targeted iptables rules, and shares the kernel with the host. Separate network and mount namespaces do not provide a virtual machine security boundary.
+- Use trusted nodes and a trusted cluster. Enrollment runs as root, creates systemd units, a dedicated veth and private nftables tables with two marked iptables forwarding hooks, and shares the kernel with the host. Separate network and mount namespaces do not provide a virtual machine security boundary.
 
 ## Install and verify
 
@@ -15,8 +15,8 @@ Download the Debian package and SHA256SUMS from the [release](https://github.com
 
 ```sh
 sha256sum -c SHA256SUMS
-gh attestation verify compute-worker_1.0.1-1_amd64.deb --repo linshuboy/compute-worker
-sudo dpkg -i compute-worker_1.0.1-1_amd64.deb
+gh attestation verify compute-worker_1.1.0-1_amd64.deb --repo linshuboy/compute-worker
+sudo dpkg -i compute-worker_1.1.0-1_amd64.deb
 ```
 
 Use the standard input of `sudo -n /usr/sbin/compute-worker` from a trusted provisioning client. Each invocation accepts one JSON object. Successful calls print one JSON document, errors go to stderr with a nonzero exit code. Diagnostics and previews are in Chinese. Keep bootstrap credentials out of shell arguments, logs and source control.
@@ -27,7 +27,7 @@ Use the standard input of `sudo -n /usr/sbin/compute-worker` from a trusted prov
 | clusterID | Stable cluster identity such as the kube-system namespace UID |
 | nodeId, nodeIP, nodeName | Local Tailscale device ID, Tailscale IPv4 and Kubernetes node name |
 | purpose | Required for preview and install. Use workstation or server |
-| peers | Array of internalIP and tailnetIP pairs for permanent nodes |
+| peers | Array of internalIP and tailnetIP pairs. Permanent nodes keep their LAN address. Each other enrolled worker uses its Tailscale IPv4 for both fields |
 | controlPlaneIP, controlPlanePort | Registered control plane internal address and port 6443 |
 | clusterDNS, clusterDomain, vxlanPort | Actual Kubernetes DNS and Cilium configuration |
 | cpu, memoryMiB, gpu | Integers for CPU and memory (zero means unlimited) and a boolean GPU switch |
@@ -37,11 +37,21 @@ Preview the exact request before install. Review the changes and conflicts. For 
 
 The worker can ping the registered InternalIP of a permanent node. IPv4 Echo Requests (type 8, code 0) go through the corresponding Tailscale peer. Connection tracking returns replies to the worker with the original InternalIP. If the tunnel route disappears, the worker drops these probes. Incoming pings to the host stay with the host.
 
+## Networking
+
+The worker requires nftables and iptables. It does not enable IPv4 forwarding on the host. Keep packet mark bit `0x20000000` free on the dedicated worker link. In the host namespace, the `ip compute_worker` table filters this link and translates cluster addresses before routing. Two marked FORWARD hooks work with a default DROP policy. The worker namespace owns its transit NAT. Keep both tables managed exclusively by the package. Do not flush the host firewall.
+
+Only enrolled peers can reach the VXLAN, kubelet and health transports. The control plane uses the permanent node address. Direct worker traffic stays on Tailscale even when peers share a physical network. Dropping a tunnel route blocks the affected cluster path. The host retains its own SSH, ICMP and desktop routing. Configure the tailnet to allow the required protocols in both directions.
+
+For membership changes, the cluster owns the `kube-system/compute-worker-peers` ConfigMap and a one-shot notification Job per node. The Job references the ConfigMap, sets no API token, and writes only a wakeup to the dedicated events directory. A systemd path unit activates a one-shot command. It reads the current ConfigMap through the existing local API proxy with the kubelet certificate, checks the node identity and updates the two peer sets atomically. The Job verifies the acknowledged SHA-256 digest of the nodes JSON. No SSH credentials or persistent agent are needed. Offline nodes need to reconnect before a new authorization set can take effect.
+
+## Detach
+
 To detach a worker, stop new scheduling, drain workloads and verify that volumes have been safely unmounted. Send previewRemove followed by remove with the same clusterID, nodeId, nodeName and nodeIP. Removal stops the dedicated runtime and deletes its node credentials, images, logs and ephemeral data. The cluster operator must handle Node deletion and revoke access separately. Removing or replacing an enrolled package is blocked until detach completes.
 
 ## Development
 
-Run `./packaging/test.sh` on a Debian-based build host with Python 3 and dpkg-deb. Tests exercise the installers without enrolling the host. Push a matching version tag, such as `v1.0.1-1`, to test, rebuild, attest and publish the package. The package has its own version, independent of Kubernetes.
+Run `./packaging/test.sh` on a Debian-based build host with Python 3 and dpkg-deb. Tests exercise the installers without enrolling the host. Run [the packet test](tests/network_netns.py) only in a disposable network-isolated container as described in its header. Push a matching version tag, such as `v1.1.0-1`, to test, rebuild, attest and publish the package. The package has its own version, independent of Kubernetes.
 
 ## License
 

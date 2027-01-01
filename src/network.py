@@ -1,4 +1,5 @@
 """Keep the worker's CNI interfaces, host ports and routes out of the user's network namespace."""
+import fcntl
 import ipaddress
 import json
 from pathlib import Path
@@ -22,8 +23,8 @@ NET_UNIT = Path("/etc/systemd/system/cluster-elastic-network.service")
 NET_DNS = Path("/etc/netns") / NS / "resolv.conf"
 
 
-def net_run(*cmd):
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
+def net_run(*cmd, script=None):
+    result = subprocess.run(cmd, input=script, capture_output=True, text=True, timeout=20, check=False)
     if result.returncode:
         raise RuntimeError(f"节点网络命令 {cmd[0]} 失败：{result.stderr.strip()[:220]}")
     return result.stdout
@@ -45,7 +46,7 @@ def peer_addresses(req):
     address = ipaddress.IPv4Address(req["nodeIP"])
     peers = [(str(ipaddress.IPv4Address(p["internalIP"])), str(ipaddress.IPv4Address(p["tailnetIP"])))
              for p in req["peers"]]
-    if address not in TAILNET or not peers:
+    if address not in TAILNET or not any(local != remote for local, remote in peers):
         raise RuntimeError("工作节点与对端必须声明 Tailscale IPv4")
     if (len({p[0] for p in peers}) != len(peers) or len({p[1] for p in peers}) != len(peers)
             or any(ipaddress.IPv4Address(remote) not in TAILNET or str(address) in (local, remote)
@@ -61,13 +62,16 @@ def tailnet_conflicts(req):
         return ["节点地址与已登录的 Tailscale IPv4 不一致"]
     online = {ip for peer in status["Peer"].values() if peer["Online"] for ip in peer["TailscaleIPs"]}
     conflicts = []
-    for _, remote in peers:
+    for local, remote in peers:
+        # Other workers can join later. A live route must still use the tunnel.
+        if local == remote and remote not in online:
+            continue
         if remote not in online:
             conflicts.append(f"集群节点 {remote} 未在 Tailscale 中在线")
         elif json.loads(net_run("ip", "-j", "-4", "route", "get", remote))[0].get("dev") != TUN:
             conflicts.append(f"集群节点 {remote} 未经 Tailscale 路由")
     control = dict(peers).get(req["controlPlaneIP"])
-    if not control or req["controlPlanePort"] != 6443:
+    if not control or control == req["controlPlaneIP"] or req["controlPlanePort"] != 6443:
         conflicts.append("控制面必须使用已登记节点的 6443 端口")
     elif not conflicts:
         try:
@@ -91,13 +95,15 @@ def transport(port):
 
 def network_preview(req):
     vxlan = vxlan_port(req)
-    missing = [name for name in ("ip", "iptables", "systemctl", "tailscale") if not shutil.which(name)]
+    missing = [name for name in ("ip", "nft", "iptables", "systemctl", "tailscale") if not shutil.which(name)]
     if missing:
         return ["缺少 " + "、".join(missing)]
     conflicts = []
     if any(path.exists() for path in (NET_DNS.parent, NET_UNIT, Path("/run/netns") / NS,
                                       Path("/sys/class/net") / LINK, Path("/sys/class/net") / PEER)):
         conflicts.append("节点专用网络名称被占用")
+    if table_exists():
+        conflicts.append("节点专用防火墙表已被占用")
     if Path("/proc/sys/net/ipv4/ip_forward").read_text().strip() != "1":
         conflicts.append("宿主未启用 IPv4 转发")
     interfaces = json.loads(net_run("ip", "-j", "-4", "addr"))
@@ -160,84 +166,188 @@ def bridge_networks():
                    if route["dev"] in bridges and route["dst"] != "default"})
 
 
-def network_rules(address, peers, bridges, dns, vxlan):
-    ports = (*transport(vxlan), ("tcp", 6443))
-    # The installer inserts at position 1. Early yields have the lowest priority.
-    def owned(table, chain, *match):
-        return [table, chain, "-m", "comment", "--comment", NS, *match]
+TABLE = "compute_worker"
+# Only packets approved before Docker's filter may bypass FORWARD DROP.
+# Clear our bit after FORWARD without disturbing the host's routing marks.
+MARK = "0x20000000"
+CLEAR = "0xdfffffff"
+HOOKS = [("FORWARD", direction, LINK, "-m", "mark", "--mark", f"{MARK}/{MARK}",
+          "-m", "comment", "--comment", NS, "-j", "ACCEPT") for direction in ("-i", "-o")]
 
-    yield owned("filter", "INPUT", "-i", LINK, "-j", "DROP")
-    yield owned("filter", "FORWARD", "-o", LINK, "-j", "DROP")
-    yield owned("filter", "FORWARD", "-i", LINK, "-j", "DROP")
-    yield owned("filter", "FORWARD", "-o", LINK, "!", "-i", TUN, "-m", "conntrack",
-                "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT")
-    # Only public Internet access may use ordinary host routing. Never leak a
-    # missing tunnel route to the LAN, even when a peer has a public InternalIP.
-    yield owned("filter", "FORWARD", "-i", LINK, "-s", TRANSIT, "!", "-o", TUN, "-j", "ACCEPT")
-    yield owned("nat", "POSTROUTING", "-s", TRANSIT, "!", "-o", TUN, "-j", "MASQUERADE")
-    for subnet in sorted(set(PRIVATE).union(bridges, (local for local, _ in peers))):
-        yield owned("filter", "FORWARD", "-i", LINK, "-d", subnet, "-j", "DROP")
-    yield owned("filter", "FORWARD", "-o", LINK, "!", "-i", TUN, "-s", str(TAILNET), "-j", "DROP")
-    for resolver in dns:
-        for proto in ("udp", "tcp"):
-            yield owned("filter", "FORWARD", "-i", LINK, "-s", TRANSIT, "!", "-o", TUN, "-d", resolver,
-                        "-p", proto, "--dport", "53", "-j", "ACCEPT")
-    for proto, port in ports:
-        yield owned("filter", "FORWARD", "-i", LINK, "-p", proto, "--dport", str(port), "-j", "DROP")
 
-    for local, remote in peers:
-        # The agent and kubelet retain native Node InternalIPs. Translate only the
-        # transport outside their network namespace, never a desktop route.
-        egress = ("-i", LINK, "-o", TUN, "-d", remote)
-        ingress = ("-i", TUN, "-o", LINK, "-s", remote, "-d", TRANSIT)
-        yield owned("filter", "FORWARD", *ingress, "-m", "conntrack", "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT")
-        for src in (TRANSIT, address):
-            yield owned("filter", "FORWARD", *egress, "-s", src, "-m", "conntrack",
-                        "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT")
-        yield owned("nat", "POSTROUTING", "-o", TUN, "-s", TRANSIT, "-d", remote,
-                    "-j", "SNAT", "--to-source", address)
-        # Keep host pings local. Only probes initiated by this worker for a
-        # registered InternalIP may open a flow. Conntrack reverses both NATs.
-        echo = ("-p", "icmp", "--icmp-type", "8/0")
-        for src in (TRANSIT, address):
-            if local != remote:
-                yield owned("nat", "PREROUTING", "-i", LINK, "-s", src, "-d", local, *echo,
-                            "-j", "DNAT", "--to-destination", remote)
-            yield owned("filter", "FORWARD", *egress, "-s", src, *echo, "-m", "conntrack",
-                        "--ctstate", "NEW", "--ctorigdst", local, "-j", "ACCEPT")
-        # A forged LAN reply may match the generic Internet return path.
-        yield owned("filter", "FORWARD", "-o", LINK, "!", "-i", TUN, "-s", local,
-                    "-p", "icmp", "--icmp-type", "0/0", "-j", "DROP")
-        for proto, port in ports:
-            match = ("-p", proto, "--dport", str(port))
-            if local != remote:
-                yield owned("nat", "PREROUTING", "-i", LINK, "-d", local, *match,
-                            "-j", "DNAT", "--to-destination", remote)
-            # Direct TC encapsulation bypasses namespace POSTROUTING; ordinary
-            # host traffic and SNATed pod traffic arrive with the transit source.
-            for src in (TRANSIT, address):
-                yield owned("filter", "FORWARD", *egress, "-s", src, *match, "-j", "ACCEPT")
-            if proto == "tcp" and port == 6443:
-                continue
-            yield owned("nat", "PREROUTING", "-i", TUN, "-s", remote, "-d", address, *match,
-                        "-j", "DNAT", "--to-destination", TRANSIT)
-            yield owned("filter", "FORWARD", *ingress, *match, "-j", "ACCEPT")
-            if local != remote:
-                yield owned("nat", "POSTROUTING", "-o", LINK, "-s", remote, "-d", TRANSIT, *match,
-                            "-j", "SNAT", "--to-source", local)
+def table_exists():
+    return f"table ip {TABLE}" in net_run("nft", "list", "tables", "ip").splitlines()
+
+
+def worker_rules(address):
+    # The worker owns both translations on its side of the point-to-point link.
+    return f"""create table ip {TABLE}
+table ip {TABLE} {{
+    chain incoming {{
+        type nat hook prerouting priority dstnat - 1;
+        iifname "{PEER}" ip daddr {TRANSIT} dnat to {address}
+    }}
+    chain outgoing {{
+        type nat hook postrouting priority srcnat - 1;
+        oifname "{PEER}" snat to {TRANSIT}
+    }}
+}}
+"""
+
+
+def peer_elements(peers):
+    # Rewrite both indexes in a single nft transaction, including removals.
+    members = {"peers": [remote for _, remote in peers], "probes": [local for local, _ in peers]}
+    return "".join(f"flush set ip {TABLE} {name}\nadd element ip {TABLE} {name} {{ {', '.join(items)} }}\n"
+                   for name, items in members.items())
+
+
+def network_rules(cfg, bridges):
+    peers = peer_addresses(cfg)
+    address = str(ipaddress.IPv4Address(cfg["nodeIP"]))
+    permanent = [(local, remote) for local, remote in peers if local != remote]
+    ports = ", ".join(f"{proto} . {port}" for proto, port in transport(vxlan_port(cfg)))
+    private = ", ".join((*PRIVATE, *bridges))
+    resolvers = (ipaddress.IPv4Address(ip) for ip in cfg["dns"])
+    dns = ", ".join(str(ip) for ip in resolvers if ip not in TAILNET)
+    dns_elements = f"elements = {{ {dns} }};" if dns else ""
+    nodes = ", ".join(local for local, _ in permanent)
+    outbound = ", ".join(f"{local} : {remote}" for local, remote in permanent)
+    inbound = ", ".join(f"{remote} : {local}" for local, remote in permanent)
+    # Cilium TC can inject VXLAN after the namespace SNAT hook. Check the
+    # uplink itself, including the native node source, before any host ACCEPT.
+    return f"""create table ip {TABLE}
+table ip {TABLE} {{
+    set peers {{ type ipv4_addr; }}
+    set probes {{ type ipv4_addr; }}
+    set nodes {{ type ipv4_addr; elements = {{ {nodes} }}; }}
+    map outbound {{ type ipv4_addr : ipv4_addr; elements = {{ {outbound} }}; }}
+    map inbound {{ type ipv4_addr : ipv4_addr; elements = {{ {inbound} }}; }}
+    set services {{ type inet_proto . inet_service; elements = {{ {ports} }}; }}
+    set reserved_ports {{ type inet_proto . inet_service; elements = {{ {ports}, tcp . 6443 }}; }}
+    set blocked {{ type ipv4_addr; flags interval; auto-merge; elements = {{ {private} }}; }}
+    set resolvers {{ type ipv4_addr; {dns_elements} }}
+
+    chain local_input {{
+        type filter hook input priority filter - 1;
+        iifname "{LINK}" drop
+    }}
+    chain forward {{
+        type filter hook forward priority filter - 1;
+        iifname "{LINK}" goto from_worker
+        oifname "{LINK}" goto to_worker
+    }}
+    chain from_worker {{
+        oifname "{TUN}" ip saddr {{ {TRANSIT}, {address} }} ip daddr @peers goto cluster
+        oifname "{TUN}" drop
+        ip saddr != {TRANSIT} drop
+        meta l4proto . th dport @reserved_ports drop
+        ip daddr @nodes drop
+        ip daddr @resolvers meta l4proto {{ tcp, udp }} th dport 53 goto permit
+        ip daddr != @blocked goto permit
+        drop
+    }}
+    chain cluster {{
+        ct direction reply ct state established,related goto permit
+        meta l4proto . th dport @services goto permit
+        ct original ip daddr @nodes tcp dport 6443 goto permit
+        ct original ip daddr @probes icmp type echo-request icmp code 0 goto permit
+        drop
+    }}
+    chain to_worker {{
+        ip daddr != {TRANSIT} drop
+        iifname "{TUN}" ip saddr @peers ct direction reply ct state established,related goto permit
+        iifname "{TUN}" ip saddr @peers ct original ip daddr {address} ct status dnat meta l4proto . th dport @services goto permit
+        iifname != "{TUN}" ip saddr != {TAILNET} ip saddr != @nodes ct direction reply ct state established,related goto permit
+        drop
+    }}
+    chain permit {{
+        meta mark set meta mark | {MARK} accept
+    }}
+    chain clear_mark {{
+        type filter hook forward priority filter + 1;
+        iifname "{LINK}" meta mark set meta mark & {CLEAR}
+        oifname "{LINK}" meta mark set meta mark & {CLEAR}
+    }}
+    chain prerouting {{
+        type nat hook prerouting priority dstnat - 1;
+        iifname "{LINK}" meta l4proto . th dport @reserved_ports dnat to ip daddr map @outbound
+        iifname "{LINK}" icmp type echo-request icmp code 0 dnat to ip daddr map @outbound
+        iifname "{TUN}" ip daddr {address} ip saddr @peers meta l4proto . th dport @services dnat to {TRANSIT}
+    }}
+    chain postrouting {{
+        type nat hook postrouting priority srcnat - 1;
+        iifname "{TUN}" oifname "{LINK}" ip daddr {TRANSIT} snat to ip saddr map @inbound
+        iifname "{LINK}" ip saddr {TRANSIT} oifname "{TUN}" snat to {address}
+        iifname "{LINK}" ip saddr {TRANSIT} oifname != "{TUN}" masquerade
+    }}
+}}
+""" + peer_elements(peers)
+
+
+def network_activate(cfg):
+    rules = network_rules(cfg, bridge_networks())
+    net_run("ip", "netns", "exec", NS, "nft", "-f", "-", script=worker_rules(str(ipaddress.IPv4Address(cfg["nodeIP"]))))
+    net_run("nft", "-f", "-", script=rules)
+    try:
+        (NET_ROOT / "active-nft").touch()
+    except OSError:
+        net_run("nft", "delete", "table", "ip", TABLE)
+        raise
+    for hook in HOOKS:
+        net_run("iptables", "-w", "5", "-I", *hook)
+
+
+def network_update_peers(req):
+    # Synchronize the systemd network lifecycle with live membership changes.
+    with (NET_ROOT / "network.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        update_membership(req)
+
+
+def update_membership(req):
+    # worker.py verifies the installed cluster and stable device identity first.
+    path = NET_ROOT / "network.json"
+    cfg = json.loads(path.read_text())
+    current = peer_addresses(cfg)
+    peers = peer_addresses(req)
+    if req["nodeIP"] != cfg["nodeIP"] or {p for p in current if p[0] != p[1]} != {p for p in peers if p[0] != p[1]}:
+        raise RuntimeError("更新对端仅允许变更已登记的外部工作节点")
+    cfg["peers"] = [{"internalIP": local, "tailnetIP": remote} for local, remote in peers]
+    staged = path.with_suffix(".tmp")
+    try:
+        staged.write_text(json.dumps(cfg))
+        active = (NET_ROOT / "active-nft").exists()
+        if active:
+            net_run("nft", "-f", "-", script=peer_elements(peers))
+        try:
+            staged.replace(path)
+        except OSError:
+            if active:
+                net_run("nft", "-f", "-", script=peer_elements(current))
+            raise
+    finally:
+        staged.unlink(missing_ok=True)
 
 
 def network_main(up):
+    with (NET_ROOT / "network.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        configure_network(up)
+
+
+def configure_network(up):
     if not up:
         if (Path("/sys/class/net") / LINK).exists():
             net_run("ip", "link", "set", LINK, "down")
-        recorded = NET_ROOT / "active-rules"
-        if recorded.is_file():
-            for entry in reversed(recorded.read_text().splitlines()):
-                table, *rule = json.loads(entry)
-                if subprocess.run(["iptables", "-w", "5", "-t", table, "-C", *rule], capture_output=True).returncode == 0:
-                    net_run("iptables", "-w", "5", "-t", table, "-D", *rule)
-            recorded.unlink()
+        owner = NET_ROOT / "active-nft"
+        if owner.exists():
+            for hook in HOOKS:
+                if subprocess.run(["iptables", "-w", "5", "-C", *hook], capture_output=True).returncode == 0:
+                    net_run("iptables", "-w", "5", "-D", *hook)
+            if table_exists():
+                net_run("nft", "delete", "table", "ip", TABLE)
+            owner.unlink()
         if (Path("/sys/class/net") / LINK).exists():
             net_run("ip", "link", "del", LINK)
         if (Path("/run/netns") / NS).exists():
@@ -245,8 +355,6 @@ def network_main(up):
         return
     cfg = json.loads((NET_ROOT / "network.json").read_text())
     address = str(ipaddress.IPv4Address(cfg["nodeIP"]))
-    peers = peer_addresses(cfg)
-    vxlan = vxlan_port(cfg)
     net_run("ip", "netns", "add", NS)
     net_run("ip", "link", "add", LINK, "type", "veth", "peer", "name", PEER, "netns", NS)
     net_run("ip", "address", "add", GATEWAY + "/30", "dev", LINK)
@@ -254,7 +362,6 @@ def network_main(up):
     # This isolated link carries only IPv4. Do not expose link-local IPv6 to the host.
     if Path("/proc/sys/net/ipv6/conf").is_dir():
         net_run("sysctl", "-q", "-w", f"net.ipv6.conf.{LINK}.disable_ipv6=1")
-    net_run("ip", "link", "set", LINK, "mtu", "1280", "up")
     inner = ("ip", "netns", "exec", NS)
     net_run(*inner, "ip", "link", "set", "lo", "up")
     net_run(*inner, "ip", "link", "set", PEER, "mtu", "1280", "up")
@@ -262,13 +369,8 @@ def network_main(up):
     net_run(*inner, "ip", "address", "add", TRANSIT + "/30", "dev", PEER, "scope", "link")
     net_run(*inner, "ip", "route", "add", "default", "via", GATEWAY, "src", address)
     net_run(*inner, "sysctl", "-q", "-w", "net.ipv4.ip_forward=1")
-    net_run(*inner, "iptables", "-t", "nat", "-A", "PREROUTING", "-i", PEER, "-d", TRANSIT,
-            "-j", "DNAT", "--to-destination", address)
-    net_run(*inner, "iptables", "-t", "nat", "-A", "POSTROUTING", "-o", PEER, "-j", "SNAT", "--to-source", TRANSIT)
-    with (NET_ROOT / "active-rules").open("w") as log:
-        for table, *rule in network_rules(address, peers, bridge_networks(), cfg["dns"], vxlan):
-            net_run("iptables", "-w", "5", "-t", table, "-I", *rule)
-            print(json.dumps([table, *rule]), file=log, flush=True)
+    network_activate(cfg)
+    net_run("ip", "link", "set", LINK, "mtu", "1280", "up")
 
 
 if __name__ == "__main__" and sys.argv[1:] in (["up"], ["down"]):

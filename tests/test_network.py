@@ -1,5 +1,4 @@
-"""Offline worker route, peer matching and firewall contracts. Never run iptables."""
-import ipaddress
+"""Offline worker route, peer matching and firewall contracts. Kernel packet tests live in network_netns.py."""
 import json
 from pathlib import Path
 import sys
@@ -24,44 +23,7 @@ def request():
                 peers=[dict(internalIP=CONTROL, tailnetIP=REMOTE), dict(internalIP=SECOND, tailnetIP=SECOND)])
 
 
-def verdict(rules, chain, **packet):
-    # Match the generated IPv4 subset in final iptables -I order.
-    for item in reversed(rules):
-        if item[1] != chain:
-            continue
-        rule = iter(item[6:])
-        invert = False
-        for key in rule:
-            if key == "!":
-                invert = True
-                continue
-            value = next(rule)
-            if key == "-j":
-                return item[-1]
-            if key == "-m":
-                continue
-            arg = packet.get(key, "")
-            if key in ("-s", "-d"):
-                matches = ipaddress.ip_address(arg) in ipaddress.ip_network(value)
-            elif key == "--ctstate":
-                matches = arg in value.split(",")
-            else:
-                matches = arg == value
-            if matches == invert:
-                break
-            invert = False
-    return None
-
-
 class NetworkTest(unittest.TestCase):
-    def setUp(self):
-        peers = network.peer_addresses(request())
-        self.rules = list(network.network_rules(WORKER, peers, ["172.19.0.0/16"], [DNS], request()["vxlanPort"]))
-
-    def packet(self, chain, src, dst, proto, port, incoming, outgoing, state="NEW"):
-        return verdict(self.rules, chain, **{"-i": incoming, "-o": outgoing, "-s": src, "-d": dst,
-                                            "-p": proto, "--dport": str(port), "--ctstate": state})
-
     def test_vxlan_port_must_be_a_nonzero_integer(self):
         for port in (None, False, True, -1, 0, 65536, "4789", 1.2):
             with self.subTest(port=port), self.assertRaisesRegex(RuntimeError, "VXLAN"):
@@ -97,98 +59,82 @@ class NetworkTest(unittest.TestCase):
                 self.assertNotIn(directory, network.NET_UNIT.read_text())
                 cfg = json.loads((network.NET_ROOT / "network.json").read_text())
                 self.assertEqual(cfg["vxlanPort"], port)
-                network.network_main(True)
-                self.rules = [json.loads(line) for line in (network.NET_ROOT / "active-rules").read_text().splitlines()]
-                for candidate in PORTS:
-                    passed = candidate == port
-                    self.assertEqual(self.packet("PREROUTING", REMOTE, WORKER, "udp", candidate, network.TUN, None),
-                                     network.TRANSIT if passed else None)
-                    self.assertEqual(self.packet("FORWARD", REMOTE, network.TRANSIT, "udp", candidate, network.TUN, network.LINK),
-                                     "ACCEPT" if passed else "DROP")
-                    self.assertEqual(self.packet("PREROUTING", network.TRANSIT, CONTROL, "udp", candidate, network.LINK, None),
-                                     REMOTE if passed else None)
-                    self.assertEqual(self.packet("FORWARD", WORKER, REMOTE, "udp", candidate, network.LINK, network.TUN),
-                                     "ACCEPT" if passed else "DROP")
-                    self.assertEqual(self.packet("FORWARD", WORKER, REMOTE, "udp", candidate, network.LINK, "eth0"), "DROP")
+                host = network.network_rules(cfg, ["172.19.0.0/16"])
+                self.assertIn(f"udp . {port}", host)
+                self.assertNotIn(f"udp . {next(p for p in PORTS if p != port)}", host)
+                self.assertIn(f"{CONTROL} : {REMOTE}", host)
+                self.assertIn(f"{REMOTE} : {CONTROL}", host)
+                self.assertIn("172.19.0.0/16", host)
+                self.assertIn(DNS, host)
+                self.assertIn(f"dnat to {WORKER}", network.worker_rules(WORKER))
 
-    def test_only_worker_rules_are_owned(self):
-        for rule in self.rules:
-            self.assertEqual(rule[2:6], ["-m", "comment", "--comment", network.NS])
-            self.assertTrue(network.LINK in rule or network.TRANSIT in rule)
+    def test_only_approved_uplink_packets_can_cross_docker_drop(self):
+        self.assertEqual(len(network.HOOKS), 2)
+        for hook in network.HOOKS:
+            self.assertEqual(hook[0], "FORWARD")
+            self.assertIn(network.NS, hook)
+            self.assertIn(network.LINK, hook)
+            self.assertIn(f"{network.MARK}/{network.MARK}", hook)
+        self.assertEqual(int(network.MARK, 16) ^ int(network.CLEAR, 16), 0xffffffff)
 
-    def test_overlay_only_ingress_and_address_restoration(self):
-        for proto, port in network.transport(request()["vxlanPort"]):
-            for src in [REMOTE, SECOND]:
-                self.assertEqual(self.packet("PREROUTING", src, WORKER, proto, port, network.TUN, None), network.TRANSIT)
-                self.assertEqual(self.packet("FORWARD", src, network.TRANSIT, proto, port, network.TUN, network.LINK), "ACCEPT")
-            self.assertEqual(self.packet("POSTROUTING", REMOTE, network.TRANSIT, proto, port, network.TUN, network.LINK), CONTROL)
-            self.assertIsNone(self.packet("PREROUTING", REMOTE, WORKER, proto, port, "eth0", None))
-            self.assertIsNone(self.packet("PREROUTING", CONTROL, WORKER, proto, port, "eth0", None))
-            self.assertIsNone(self.packet("PREROUTING", "100.64.0.99", WORKER, proto, port, network.TUN, None))
-        self.assertIsNone(self.packet("PREROUTING", REMOTE, WORKER, "tcp", 6443, network.TUN, None))
+    def test_peer_growth_only_changes_set_members(self):
+        cfg = dict(request(), dns=[DNS])
+        more = [dict(internalIP=f"100.65.1.{i}", tailnetIP=f"100.65.1.{i}") for i in range(1, 201)]
+        small = network.network_rules(cfg, [])
+        big = network.network_rules(dict(cfg, peers=cfg["peers"] + more), [])
+        self.assertEqual(small.split("flush set")[0], big.split("flush set")[0])
+        self.assertIn(more[-1]["tailnetIP"], big)
+        self.assertNotIn(more[-1]["tailnetIP"], small)
 
-    def test_tunnel_and_api_dnat_never_fall_back_to_lan(self):
-        for proto, port in (*network.transport(request()["vxlanPort"]), ("tcp", "6443")):
-            for src in (WORKER, network.TRANSIT):
-                self.assertEqual(self.packet("PREROUTING", src, CONTROL, proto, port, network.LINK, None), REMOTE)
-                for dst in (REMOTE, SECOND):
-                    self.assertEqual(self.packet("FORWARD", src, dst, proto, port, network.LINK, network.TUN), "ACCEPT")
-                    self.assertEqual(self.packet("FORWARD", src, dst, proto, port, network.LINK, "eth0"), "DROP")
-                self.assertEqual(self.packet("FORWARD", src, CONTROL, proto, port, network.LINK, "eth0"), "DROP")
-        self.assertEqual(self.packet("POSTROUTING", network.TRANSIT, REMOTE, "tcp", 6443, network.LINK, network.TUN), WORKER)
-        self.assertEqual(self.packet("FORWARD", network.TRANSIT, REMOTE, "tcp", 39999, network.LINK, network.TUN, "ESTABLISHED"), "ACCEPT")
+    def test_offline_worker_does_not_block_control_plane_check(self):
+        status = dict(BackendState="Running", Self=dict(TailscaleIPs=[WORKER]),
+                      Peer={REMOTE: dict(Online=True, TailscaleIPs=[REMOTE]),
+                            SECOND: dict(Online=False, TailscaleIPs=[SECOND])})
+        with patch.object(network, "net_run", side_effect=[json.dumps(status), json.dumps([{"dev": network.TUN}])]), \
+                patch.object(network.socket, "create_connection"):
+            self.assertEqual(network.tailnet_conflicts(request()), [])
+        status["Peer"][REMOTE]["Online"] = False
+        with patch.object(network, "net_run", return_value=json.dumps(status)), \
+                patch.object(network.socket, "create_connection") as connect:
+            self.assertTrue(network.tailnet_conflicts(request()))
+            connect.assert_not_called()
 
-    def ping(self, chain, src, dst, incoming, outgoing, kind="8/0", state="NEW", original=None):
-        return verdict(self.rules, chain, **{"-i": incoming, "-o": outgoing, "-s": src, "-d": dst,
-                                             "-p": "icmp", "--icmp-type": kind, "--ctstate": state,
-                                             "--ctorigdst": original or dst})
+    def test_runtime_peer_change_is_one_batch_and_preserves_installed_identity(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(network, "NET_ROOT", Path(directory)), \
+                patch.object(network, "net_run") as run:
+            path = network.NET_ROOT / "network.json"
+            path.write_text(json.dumps(request()))
+            req = dict(request(), peers=request()["peers"][:1])
+            network.network_update_peers(req)
+            run.assert_not_called()
+            self.assertEqual(json.loads(path.read_text()), req)
+            (network.NET_ROOT / "active-nft").touch()
+            network.network_update_peers(request())
+            run.assert_called_once_with("nft", "-f", "-", script=network.peer_elements(network.peer_addresses(request())))
+            self.assertEqual(json.loads(path.read_text()), request())
+            run.reset_mock()
+            for invalid in (dict(req, nodeIP="100.65.0.9"), dict(req, peers=request()["peers"][1:])):
+                with self.assertRaises(RuntimeError):
+                    network.network_update_peers(invalid)
+            run.assert_not_called()
+            run.side_effect = RuntimeError("nft failed")
+            with self.assertRaisesRegex(RuntimeError, "nft failed"):
+                network.network_update_peers(req)
+            self.assertEqual(json.loads(path.read_text()), request())
+            self.assertFalse(path.with_suffix(".tmp").exists())
 
-    def test_worker_ping_uses_the_permanent_peer_and_existing_reply_path(self):
-        link, tun, transit = network.LINK, network.TUN, network.TRANSIT
-        for local, remote in ((CONTROL, REMOTE), (SECOND, SECOND)):
-            for src in (transit, WORKER):
-                with self.subTest(local=local, src=src):
-                    translated = self.ping("PREROUTING", src, local, link, None)
-                    self.assertEqual(translated, remote if local != remote else None)
-                    self.assertEqual(self.ping("FORWARD", src, remote, link, tun, original=local), "ACCEPT")
-                    self.assertEqual(self.ping("FORWARD", src, remote, link, "eth0", original=local), "DROP")
-                    self.assertEqual(self.ping("FORWARD", src, local, link, "eth0"), "DROP")
-            self.assertEqual(self.ping("POSTROUTING", transit, remote, link, tun), WORKER)
-            self.assertEqual(self.ping("FORWARD", remote, transit, tun, link, "0/0", "ESTABLISHED"), "ACCEPT")
-            self.assertEqual(self.ping("FORWARD", remote, transit, tun, link, "0/0"), "DROP")
-            self.assertEqual(self.ping("FORWARD", local, transit, "eth0", link, "0/0", "ESTABLISHED"), "DROP")
-            self.assertEqual(self.ping("FORWARD", remote, transit, "eth0", link, "0/0", "ESTABLISHED"), "DROP")
-
-    def test_ping_rejects_unmapped_targets_wrong_sources_and_other_types(self):
-        link, tun, transit = network.LINK, network.TUN, network.TRANSIT
-        for kind in ("8/1", "0/0", "3/0", "13/0"):
-            self.assertIsNone(self.ping("PREROUTING", transit, CONTROL, link, None, kind))
-            self.assertEqual(self.ping("FORWARD", transit, REMOTE, link, tun, kind, original=CONTROL), "DROP")
-        for src in ("10.0.0.1", SECOND):
-            self.assertIsNone(self.ping("PREROUTING", src, CONTROL, link, None))
-            self.assertEqual(self.ping("FORWARD", src, REMOTE, link, tun, original=CONTROL), "DROP")
-        self.assertIsNone(self.ping("PREROUTING", transit, "192.168.0.8", link, None))
-        self.assertEqual(self.ping("FORWARD", transit, "192.168.0.8", link, "eth0"), "DROP")
-        self.assertEqual(self.ping("FORWARD", transit, "100.64.0.99", link, tun, original=CONTROL), "DROP")
-        self.assertEqual(self.ping("FORWARD", transit, REMOTE, link, tun), "DROP")
-        self.assertEqual(self.ping("FORWARD", transit, SECOND, link, tun, original=CONTROL), "DROP")
-
-    def test_peer_ping_to_the_host_is_never_redirected(self):
-        for peer in (REMOTE, SECOND):
-            self.assertIsNone(self.ping("PREROUTING", peer, WORKER, network.TUN, None))
-            self.assertIsNone(self.ping("PREROUTING", peer, WORKER, "eth0", None))
-            self.assertIsNone(self.ping("PREROUTING", peer, CONTROL, "eth0", None))
-            self.assertEqual(self.ping("FORWARD", peer, network.TRANSIT, network.TUN, network.LINK), "DROP")
-
-    def test_internet_dns_and_private_networks(self):
-        for proto in ["udp", "tcp"]:
-            self.assertEqual(self.packet("FORWARD", network.TRANSIT, DNS, proto, 53, network.LINK, "eth0"), "ACCEPT")
-        for dst in ["192.168.0.5", "172.19.0.5", "10.3.1.17", "100.64.0.99", DNS, network.GATEWAY]:
-            self.assertEqual(self.packet("FORWARD", network.TRANSIT, dst, "tcp", 443, network.LINK, "eth0"), "DROP")
-        self.assertEqual(self.packet("INPUT", network.TRANSIT, WORKER, "tcp", 22, network.LINK, None), "DROP")
-        self.assertEqual(self.packet("FORWARD", network.TRANSIT, "1.1.1.1", "tcp", 443, network.LINK, "eth0"), "ACCEPT")
-        self.assertEqual(self.packet("FORWARD", network.TRANSIT, "1.1.1.1", "tcp", 443, network.LINK, network.TUN), "DROP")
-        self.assertEqual(self.packet("FORWARD", "10.2.0.15", "1.1.1.1", "tcp", 443, network.LINK, "eth0"), "DROP")
+    def test_failed_config_replace_restores_kernel_membership(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(network, "NET_ROOT", Path(directory)), \
+                patch.object(network, "net_run") as run:
+            path = network.NET_ROOT / "network.json"
+            path.write_text(json.dumps(request()))
+            (network.NET_ROOT / "active-nft").touch()
+            with patch.object(Path, "replace", side_effect=OSError()), self.assertRaises(OSError):
+                network.network_update_peers(dict(request(), peers=request()["peers"][:1]))
+            self.assertEqual(run.call_count, 2)
+            self.assertNotIn(SECOND, run.call_args_list[0].kwargs["script"])
+            self.assertIn(SECOND, run.call_args_list[1].kwargs["script"])
+            self.assertEqual(json.loads(path.read_text()), request())
 
     def test_preflight_maps_only_authenticated_online_peers(self):
         status = dict(BackendState="Running", Self=dict(TailscaleIPs=[WORKER]),
