@@ -21,6 +21,9 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import network
 import devices
+if __name__ == "__main__":
+    sys.modules["worker"] = sys.modules[__name__]
+import recovery
 
 PACKAGE = Path("/usr/lib/compute-worker")
 ROOT = Path("/var/lib/cluster-elastic")
@@ -282,7 +285,7 @@ def unmount():
 def prepare_mounts():
     state = json.loads((ROOT / "state.json").read_text())
     if state["purpose"] == "workstation":
-        devices.isolate(state["gpu"], RUN)
+        devices.isolate(devices.boot_gpu(state["gpu"]), RUN)
     for relative, path in BINDINGS.items():
         run("mount", "--bind", ROOT / relative, path)
     run("mount", "--make-rshared", "/var/lib/kubelet")
@@ -355,7 +358,20 @@ def refresh_peers():
     os.replace(ack.name, ROOT / "peer-events/applied")
 
 
+def resource_limits(req):
+    limits = ""
+    if req["cpu"]:
+        limits += f"CPUQuota={req['cpu'] * 100}%\n"
+    if req["memoryMiB"]:
+        limits += f"MemoryMax={req['memoryMiB']}M\n"
+    return limits.strip()
+
+
 def units(req):
+    return service_units(req, resource_limits(req), f"{req['controlPlaneIP']}:{req['controlPlanePort']}")
+
+
+def service_units(req, limits, endpoint):
     net = f"Requires={NETWORK}\nAfter={NETWORK}"
     ns = "NetworkNamespacePath=/run/netns/compute-worker"
     # NetworkNamespacePath creates a separate /run mount view on systemd.
@@ -367,15 +383,11 @@ Delegate=yes
 Restart=on-failure
 RestartSec=5
 """
-    limits = ""
-    if req["cpu"]:
-        limits += f"CPUQuota={req['cpu'] * 100}%\n"
-    if req["memoryMiB"]:
-        limits += f"MemoryMax={req['memoryMiB']}M\n"
     labels = "compute.cluster.io/elastic=true"
     if req["gpu"]:
         labels += ",compute.cluster.io/gpu=true"
-    return {
+    result = {
+        **recovery.boot_units(req["gpu"]),
         **peer_units(),
         **network.network_units(),
         SLICE: f"""[Unit]
@@ -409,7 +421,7 @@ BindIPv6Only=ipv6-only
 {net}
 [Service]
 {ns}
-ExecStart={PROXY} {req["controlPlaneIP"]}:{req["controlPlanePort"]}
+ExecStart={PROXY} {endpoint}
 """,
         RUNTIME: f"""[Unit]
 Requires={MOUNTS}
@@ -429,6 +441,9 @@ ExecStart={mount_ns} {ROOT}/bin/kubelet --config={ROOT}/kubelet.json --kubeconfi
 WantedBy=multi-user.target
 """,
     }
+    for name in (NETWORK, MOUNTS, SOCKET, RUNTIME, KUBELET):
+        result[name] = result[name].replace("[Unit]\n", f"[Unit]\nOnFailure={recovery.SERVICE}\n", 1)
+    return result
 
 
 def bootstrap(req):
@@ -463,8 +478,13 @@ def install(req, info):
     if Path(__file__).resolve() != PACKAGE / "worker.py":
         raise RuntimeError("安装必须使用已安装的 compute-worker 软件包")
     ca = bootstrap(req)
+    digest = req.get("packageSHA256", "")
+    if digest and not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise RuntimeError("接入包摘要格式无效")
     ROOT.mkdir(mode=0o700)
-    state = {"clusterID": req["clusterID"], "nodeId": req["nodeId"], "nodeName": req["nodeName"], "nodeIP": req["nodeIP"],
+    state = {"packageSHA256": digest, "limits": resource_limits(req),
+             "endpoint": f"{req['controlPlaneIP']}:{req['controlPlanePort']}",
+             "clusterID": req["clusterID"], "nodeId": req["nodeId"], "nodeName": req["nodeName"], "nodeIP": req["nodeIP"],
              "purpose": req["purpose"], "gpu": req["gpu"], "units": {}, "dirs": {}, "kernel": {},
              "network": False, "starting": False}
     save(state)
@@ -495,6 +515,7 @@ def install(req, info):
         run("systemctl", "enable", "--now", KUBELET, PEER_PATH)
         wait_certificate()
         (ROOT / "bootstrap").unlink()
+        run("systemctl", "enable", "--now", recovery.TIMER, recovery.WATCH)
     except Exception as failure:
         (ROOT / "bootstrap").unlink(missing_ok=True)
         try:
@@ -522,16 +543,10 @@ def installed_worker(req):
 
 def remove(req):
     state = installed_worker(req)
-    installed = []
-    for name, (inode, digest) in state["units"].items():
-        path = SYSTEM / name
-        if path.is_symlink() or path.exists() and (path.stat().st_ino != inode or
-                                                   hashlib.sha256(path.read_bytes()).hexdigest() != digest):
-            raise RuntimeError(f"已登记的 systemd 单元 {name} 被修改，拒绝接管")
-        if path.exists():
-            installed.append(name)
+    recovery.verify_units(state)
+    installed = [name for name in state["units"] if (SYSTEM / name).exists()]
     if state["starting"]:
-        for name in (PEER_PATH, KUBELET):
+        for name in (recovery.TIMER, recovery.WATCH, PEER_PATH, KUBELET):
             if name in installed:
                 run("systemctl", "disable", "--now", name)
     # ExecStartPre records the first possible admission, even if installation
@@ -591,6 +606,8 @@ def remove(req):
     if str(RUN) in state["dirs"] and RUN.exists():
         unmount()
         erase_private(RUN)
+    import maintenance
+    maintenance.revoke()
     erase_private(ROOT)
     return {"changes": ["已移除独立 Linux worker"], "conflicts": []}
 
@@ -630,6 +647,10 @@ def worker(req):
     status = json.loads(run("tailscale", "status", "--json"))
     if status["Self"]["ID"] != req["nodeId"]:
         raise RuntimeError("本机 Tailscale 设备 ID 与请求不一致")
+    if req["action"] in ("authorize", "revoke"):
+        import maintenance
+        installed_worker(req)
+        return maintenance.authorize(req) if req["action"] == "authorize" else maintenance.revoke()
     if req["action"] == "previewRemove":
         installed = ROOT.exists()
         changes = []
@@ -671,7 +692,21 @@ def main():
     try:
         if os.geteuid() != 0:
             raise RuntimeError("Linux 工作节点操作需要 root 权限")
-        if sys.argv[1:] == ["peers"]:
+        if sys.argv[1:] == ["tunnel"]:
+            recovery.check_tunnel(json.loads((ROOT / "state.json").read_text()))
+        elif sys.argv[1:] == ["recover"]:
+            lock = os.open("/run", os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    # Installation and in-place upgrade own their own start
+                    # jobs. The boot timer can elapse while enabling it.
+                    return
+                recovery.recover()
+            finally:
+                os.close(lock)
+        elif sys.argv[1:] == ["peers"]:
             refresh_peers()
         elif sys.argv[1:] == ["mounts"]:
             prepare_mounts()

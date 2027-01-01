@@ -15,8 +15,8 @@ Download the Debian package and SHA256SUMS from the [release](https://github.com
 
 ```sh
 sha256sum -c SHA256SUMS
-gh attestation verify compute-worker_1.3.1-1_amd64.deb --repo linshuboy/compute-worker
-sudo dpkg -i compute-worker_1.3.1-1_amd64.deb
+gh attestation verify compute-worker_2027.1.18_amd64.deb --repo linshuboy/compute-worker
+sudo dpkg -i compute-worker_2027.1.18_amd64.deb
 ```
 
 Use the standard input of `sudo -n /usr/sbin/compute-worker` from a trusted provisioning client. Each invocation accepts one JSON object. Successful calls print one JSON document, errors go to stderr with a nonzero exit code. Diagnostics and previews are in Chinese. Keep bootstrap credentials out of shell arguments, logs and source control.
@@ -54,6 +54,16 @@ The workstation mount namespace provides its own device tree, including FUSE and
 
 The runtime binds a private JuiceFS cache over /var/jfsCache. Original cache contents and existing directory modes stay on the host. New public mount targets use mode 0755. The worker state and credentials remain private. A systemd path unit watches resolver changes and updates the private DNS file and the nftables resolver set. New forwarding hooks follow existing user rules. A peer-scoped identity SNAT binding at the outer hop keeps Tailscale masquerading from hiding the original sender before peer validation. Enrollment checks dedicated routes, port conflicts and firewall ownership.
 
+## Recovery and delegated maintenance
+
+After enrollment, systemd starts the worker at boot. The recovery unit checks its registered identity, network, devices, runtime and kubelet on service failure, at boot and on dependency events. Retries are bounded. A late NVIDIA driver can require a drained rebuild of the private device view. Resolve missing host prerequisites on the host. Recovery never replaces the host driver or restarts the user’s Docker or SSH service.
+
+An administrator may optionally authorize one dedicated Ed25519 key per node. The initial SSH login can use root or a sudo user. Its password, sudo password and personal private key are never enrollment fields. Pass the enrolled identity and the new public key to the privileged tool with action `authorize`. OpenSSH must already accept root public-key authentication. The tool will not reconfigure sshd. It appends a forced-command grant to root’s authorized_keys. The command must be `compute-worker` and the connection must originate from a registered permanent peer over Tailscale. No interactive or forwarding access is granted.
+
+The restricted command accepts `diagnose`, `repair`, `upgrade`, `beginRotation`, `commitRotation` and `revoke`. Verify a replacement key before committing rotation with the new key. Revocation removes both keys during rotation. Keep the signing-in administrator’s original access available for recovery. If the host is offline, revoke locally or reconnect before declaring revocation complete.
+
+The management release and Debian package share a version. A managed upgrade checks the SHA-256 from the management release and independently retrieves the official GitHub checksum over HTTPS. It preserves enrollment, certificate, cached images and running services. Resend the approved transaction after an interrupted update. The DEB contains enrollment and maintenance tools. Its version does not replace independent upstream runtime versions. Upgrading the package does not restart a running kubelet to switch its binary.
+
 ## Detach
 
 To detach a worker, stop new scheduling, drain workloads and verify that volumes have been safely unmounted. Send previewRemove followed by remove with the same clusterID, nodeId, nodeName and nodeIP. Removal stops the dedicated runtime and deletes its node credentials, images, logs and ephemeral data. The cluster operator must handle Node deletion and revoke access separately. Removing or replacing an enrolled package is blocked until detach completes.
@@ -62,7 +72,7 @@ If enrollment is interrupted, repeat the removal request with the same identity.
 
 ## Development
 
-Run `./packaging/test.sh` on a Debian-based build host with Python 3 and dpkg-deb. Tests exercise the installers without enrolling the host. Run [the packet test](tests/network_netns.py) only in a disposable network-isolated container as described in its header. Push a matching version tag, such as `v1.3.1-1`, to test, rebuild, attest and publish the package. The package has its own version, independent of Kubernetes.
+Run `./packaging/test.sh` on a Debian-based build host with Python 3 and dpkg-deb. Tests exercise the installers without enrolling the host. Run [the packet test](tests/network_netns.py) only in a disposable network-isolated container as described in its header. Push a matching version tag, such as `v2027.1.18`, to test, rebuild, attest and publish the package. The package has its own version, independent of Kubernetes.
 
 ## License
 

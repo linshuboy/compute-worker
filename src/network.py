@@ -202,6 +202,7 @@ After=network-online.target docker.service tailscaled.service {DNS_PATH}
 [Service]
 Type=oneshot
 RemainAfterExit=yes
+ExecStartPre=/usr/bin/python3 -IB /usr/lib/compute-worker/worker.py tunnel
 ExecStart={tool} up
 ExecStopPost={tool} down
 """,

@@ -1,10 +1,17 @@
 #!/bin/sh
 set -eu
+# dpkg calls the new prerm with failed-upgrade if the old prerm refused.
+# Only an explicitly verified transaction may replace an enrolled package.
 case "$1" in
-    remove|upgrade|failed-upgrade)
-        if [ -e /var/lib/cluster-elastic/state.json ]; then
-            echo "Drain and detach the active compute worker before removing or replacing the package." >&2
-            exit 1
-        fi
-        ;;
+    upgrade) target=${2:-} ;;
+    failed-upgrade) target=${3:-} ;;
+    remove) target= ;;
+    *) exit 0 ;;
 esac
+if [ -e /var/lib/cluster-elastic/state.json ]; then
+    if [ -n "$target" ] && [ "${COMPUTE_WORKER_UPGRADE:-}" = "$target" ]; then
+        exit 0
+    fi
+    echo "Use managed upgrade, or drain and detach the active compute worker first." >&2
+    exit 1
+fi

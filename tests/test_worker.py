@@ -270,6 +270,7 @@ class WorkerTest(unittest.TestCase):
 
     def test_mounts_are_private_and_use_pod_paths(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(worker, "run") as run, \
+                patch.object(worker.devices, "boot_gpu", return_value=True), \
                 patch.object(worker.devices, "isolate") as isolate, patch.object(worker, "ROOT", Path(directory)):
             worker.save(dict(request(), purpose="workstation"))
             worker.prepare_mounts()
