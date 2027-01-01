@@ -1,0 +1,50 @@
+name: Test and release
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: ./packaging/test.sh
+      - id: digest
+        run: echo "sha=$(cut -d' ' -f1 dist/SHA256SUMS)" >> "$GITHUB_OUTPUT"
+    outputs:
+      sha: ${{ steps.digest.outputs.sha }}
+  release:
+    needs: test
+    if: startsWith(github.ref, 'refs/tags/v') && github.repository == 'linshuboy/compute-worker'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check tag and repeat build
+        env:
+          EXPECTED: ${{ needs.test.outputs.sha }}
+        run: |
+          test "v$(awk '/^Version: / {print $2}' packaging/control)" = "$GITHUB_REF_NAME"
+          ./build.sh
+          test "$(cut -d' ' -f1 dist/SHA256SUMS)" = "$EXPECTED"
+      - name: Attest the Debian package
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: dist/*.deb
+      - name: Publish to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.deb dist/SHA256SUMS \
+            --verify-tag --title "compute-worker $GITHUB_REF_NAME" --generate-notes

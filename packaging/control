@@ -1,0 +1,12 @@
+Package: compute-worker
+Version: 1.0.0-1
+Architecture: amd64
+Section: admin
+Priority: optional
+Maintainer: linshuboy <20389206+linshuboy@users.noreply.github.com>
+Homepage: https://github.com/linshuboy/compute-worker
+Depends: libc6 (>= 2.34), python3 (>= 3.9), systemd, util-linux, mount, iproute2, iptables, procps, kmod, curl, ca-certificates
+Description: Linux Kubernetes worker enrollment over Tailscale
+ Manages a separate container runtime and network and mount namespaces.
+ Requires an existing Tailscale connection and a trusted Kubernetes cluster.
+ Downloads pinned Kubernetes and container runtime artifacts on enrollment.

@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+case "$1" in
+    remove|upgrade|failed-upgrade)
+        if [ -e /var/lib/cluster-elastic/state.json ]; then
+            echo "Drain and detach the active compute worker before removing or replacing the package." >&2
+            exit 1
+        fi
+        ;;
+esac
