@@ -694,6 +694,12 @@ def main():
             raise RuntimeError("Linux 工作节点操作需要 root 权限")
         if sys.argv[1:] == ["tunnel"]:
             recovery.check_tunnel(json.loads((ROOT / "state.json").read_text()))
+        elif sys.argv[1:] == ["retry-budget"]:
+            # ExecCondition runs before every attempt, even after systemd
+            # killed a timed-out job. Skipping this job leaves the path armed.
+            count = int(run("systemctl", "show", "-p", "NRestarts", "--value", recovery.SERVICE, timeout=5))
+            if count >= recovery.ATTEMPTS:
+                sys.exit(f"本轮恢复已尝试 {recovery.ATTEMPTS} 次，等待依赖变化或手动修复")
         elif sys.argv[1:] == ["recover"]:
             lock = os.open("/run", os.O_RDONLY | os.O_DIRECTORY)
             try:

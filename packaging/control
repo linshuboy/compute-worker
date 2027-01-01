@@ -1,5 +1,5 @@
 Package: compute-worker
-Version: 2027.1.18
+Version: 2027.1.19
 Architecture: amd64
 Section: admin
 Priority: optional

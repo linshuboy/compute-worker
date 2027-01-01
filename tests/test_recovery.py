@@ -40,11 +40,15 @@ class RecoveryTest(unittest.TestCase):
             self.assertIn(f"OnFailure={r.SERVICE}", units[name])
         self.assertIn("worker.py tunnel", units[w.NETWORK])
         self.assertIn("Restart=on-failure", units[r.SERVICE])
-        self.assertIn("StartLimitBurst=6", units[r.SERVICE])
+        self.assertIn("StartLimitIntervalSec=0", units[r.SERVICE])
+        self.assertIn("worker.py retry-budget", units[r.SERVICE])
+        self.assertNotIn("StartLimitBurst", units[r.SERVICE])
         self.assertIn("OnBootSec=45s", units[r.TIMER])
         self.assertNotIn("OnUnitInactive", units[r.TIMER])
         self.assertIn("tailscaled.sock", units[r.WATCH])
-        self.assertIn("nvidia-uvm", units[r.WATCH])
+        self.assertNotIn("/dev/nvidia", units[r.WATCH])
+        self.assertIn("PathChanged=/run/udev/data/+module:nvidia\n", units[r.WATCH])
+        self.assertIn("PathChanged=/run/udev/data/+module:nvidia_uvm\n", units[r.WATCH])
         self.assertNotIn("nvidia", r.boot_units(False)[r.WATCH])
         self.assertNotIn("sysctl", str(units))
         self.assertIn("CPUQuota=200%", units[w.SLICE])
@@ -53,7 +57,10 @@ class RecoveryTest(unittest.TestCase):
         r.restore_runtime()
         args = self.run.call_args.args
         self.assertEqual(args[:2], ("systemctl", "start"))
-        for name in (w.NETWORK, w.MOUNTS, w.RUNTIME, w.KUBELET, w.PEER_PATH, r.TIMER, r.WATCH):
+        self.assertEqual(self.run.call_args_list[0].args, ("systemctl", "reset-failed", r.SERVICE, r.WATCH))
+        self.assertEqual(self.run.call_args_list[1].args, ("systemctl", "restart", r.WATCH))
+        self.assertEqual(self.run.call_args_list[2].args, ("systemctl", "start", r.TIMER))
+        for name in (w.NETWORK, w.MOUNTS, w.RUNTIME, w.KUBELET, w.PEER_PATH):
             self.assertIn(name, args)
         self.assertNotIn("tailscaled.service", args)
 
@@ -94,6 +101,33 @@ class RecoveryTest(unittest.TestCase):
         r.check_cri.assert_called_once()
         r.check_kubelet.assert_called_once()
         self.assertEqual(self.run.call_args.args[:2], ("systemctl", "start"))
+        self.assertEqual(self.run.call_count, 1)
+        self.assertNotIn(r.WATCH, self.run.call_args.args)
+        self.assertNotIn(r.TIMER, self.run.call_args.args)
+
+    def test_retry_budget_is_scoped_to_automatic_restarts_without_taking_lock(self):
+        with patch.object(w.os, "geteuid", return_value=0), patch.object(w.os, "umask"), \
+                patch.dict(w.os.environ), patch.object(w.sys, "argv", ["worker.py", "retry-budget"]), \
+                patch.object(w.fcntl, "flock") as lock:
+            for index in range(r.ATTEMPTS):
+                self.run.return_value = str(index)
+                w.main()
+            self.run.return_value = str(r.ATTEMPTS)
+            with self.assertRaisesRegex(SystemExit, "6 次"):
+                w.main()
+            self.run.return_value = "0"
+            w.main()
+            self.assertIn("NRestarts", self.run.call_args.args)
+            lock.assert_not_called()
+
+    def test_explicit_repair_rearms_the_path_without_touching_healthy_workloads(self):
+        self.patch(r, "diagnose", return_value=dict(needsDrain=False, checks=[]))
+        r.repair(False)
+        self.assertEqual([c.args for c in self.run.call_args_list], [
+            ("systemctl", "reset-failed", r.SERVICE, r.WATCH),
+            ("systemctl", "restart", r.WATCH),
+            ("systemctl", "start", r.TIMER)])
+
 
     def test_gpu_delayed_publication_is_bounded_and_cpu_survives_driver_loss(self):
         with patch.object(devices.time, "sleep") as sleep, patch.object(devices, "require_devices") as ready, \
@@ -204,8 +238,8 @@ class RecoveryTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "late pod"):
             r.repair(True, ["ds"])
         self.assertEqual(self.run.call_args_list[0].args, ("systemctl", "stop", w.KUBELET))
-        self.assertEqual(self.run.call_args_list[1].args[:2], ("systemctl", "start"))
-        self.assertEqual(self.run.call_count, 2)
+        self.assertEqual(self.run.call_args_list[-1].args[:2], ("systemctl", "start"))
+        self.assertEqual(self.run.call_count, 5)
 
 
 if __name__ == "__main__":

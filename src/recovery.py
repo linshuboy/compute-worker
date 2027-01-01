@@ -14,21 +14,25 @@ import worker as w
 SERVICE = "compute-worker-recovery.service"
 TIMER = "compute-worker-recovery.timer"
 WATCH = "compute-worker-recovery.path"
+ATTEMPTS = 6
 FAILURES = (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError)
 
 
 def boot_units(gpu):
-    devices_watch = "PathChanged=/dev/nvidiactl\nPathChanged=/dev/nvidia-uvm\n" if gpu else ""
+    # NVIDIA probes open and close the character devices for writing. Watch
+    # actual udev module events so a health check cannot trigger itself.
+    devices_watch = ("PathChanged=/run/udev/data/+module:nvidia\n"
+                     "PathChanged=/run/udev/data/+module:nvidia_uvm\n") if gpu else ""
     return {
         SERVICE: f"""[Unit]
 Description=Resume enrolled compute worker
 After=network-online.target tailscaled.service
 ConditionPathExists={w.ROOT}/state.json
 ConditionPathExists=!{w.ROOT}/bootstrap
-StartLimitIntervalSec=10min
-StartLimitBurst=6
+StartLimitIntervalSec=0
 [Service]
 Type=oneshot
+ExecCondition=/usr/bin/python3 -IB {w.PACKAGE}/worker.py retry-budget
 ExecStart=/usr/bin/python3 -IB {w.PACKAGE}/worker.py recover
 TimeoutStartSec=100
 Restart=on-failure
@@ -242,10 +246,23 @@ def rewrite_units():
     w.run("systemctl", "enable", w.KUBELET, w.PEER_PATH, TIMER, WATCH)
 
 
+def arm_recovery():
+    # daemon-reload updates the unit definition, but a live path can still
+    # hold the old inotify watches. Re-arm it only during explicit maintenance.
+    w.run("systemctl", "reset-failed", SERVICE, WATCH)
+    w.run("systemctl", "restart", WATCH)
+    w.run("systemctl", "start", TIMER)
+
+
 def restore_runtime():
+    arm_recovery()
+    start_worker()
+
+
+def start_worker():
     # Starting a unit already active is a no-op. Pull in its dependencies
     # explicitly too, as a dependency job failure can leave kubelet inactive.
-    w.run("systemctl", "start", TIMER, WATCH, network.DNS_PATH, w.NETWORK, w.SOCKET,
+    w.run("systemctl", "start", network.DNS_PATH, w.NETWORK, w.SOCKET,
           w.MOUNTS, w.RUNTIME, w.KUBELET, w.PEER_PATH, timeout=60)
 
 
@@ -254,7 +271,7 @@ def recover():
     verify_units(state)
     check_tunnel(state)
     check_kernel()
-    restore_runtime()
+    start_worker()
     check_network(state)
     check_mounts(json.loads((w.ROOT / "state.json").read_text()))
     check_cri()
@@ -318,12 +335,13 @@ def diagnose():
 def repair(drained, system_pods=()):
     report = diagnose()
     failed = {item["id"] for item in report["checks"] if item["status"] == "error"}
-    if failed.intersection({"kernel", "tailscale"}):
-        return report
     if report["needsDrain"] and drained is not True:
         return report
     if "systemd" in failed:
         rewrite_units()
+    if failed.intersection({"kernel", "tailscale"}):
+        arm_recovery()
+        return diagnose()
     if report["needsDrain"]:
         if not isinstance(system_pods, (list, tuple)) or any(not isinstance(uid, str) or not uid for uid in system_pods):
             raise RuntimeError("系统 Pod 身份清单无效")
@@ -342,4 +360,6 @@ def repair(drained, system_pods=()):
             restore_runtime()
     elif failed - {"gpu"}:
         restore_runtime()
+    else:
+        arm_recovery()
     return diagnose()
