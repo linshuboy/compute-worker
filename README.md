@@ -15,8 +15,8 @@ Download the Debian package and SHA256SUMS from the [release](https://github.com
 
 ```sh
 sha256sum -c SHA256SUMS
-gh attestation verify compute-worker_1.0.0-1_amd64.deb --repo linshuboy/compute-worker
-sudo dpkg -i compute-worker_1.0.0-1_amd64.deb
+gh attestation verify compute-worker_1.0.1-1_amd64.deb --repo linshuboy/compute-worker
+sudo dpkg -i compute-worker_1.0.1-1_amd64.deb
 ```
 
 Use the standard input of `sudo -n /usr/sbin/compute-worker` from a trusted provisioning client. Each invocation accepts one JSON object. Successful calls print one JSON document, errors go to stderr with a nonzero exit code. Diagnostics and previews are in Chinese. Keep bootstrap credentials out of shell arguments, logs and source control.
@@ -35,11 +35,13 @@ Use the standard input of `sudo -n /usr/sbin/compute-worker` from a trusted prov
 
 Preview the exact request before install. Review the changes and conflicts. For install, add the short-lived credential and change the action. Revoke the bootstrap grant after use. The worker downloads pinned artifacts over HTTPS and verifies their SHA-256 digests. Review the [pins](src/worker.py) before deploying. A workstation uses [kubelet-workstation](https://github.com/linshuboy/kubelet-workstation) to preserve the host kernel tunables checked by kubelet. A server uses the official upstream binary and may change host settings. Both preserve host swap while setting NoSwap for pods.
 
+The worker can ping the registered InternalIP of a permanent node. IPv4 Echo Requests (type 8, code 0) go through the corresponding Tailscale peer. Connection tracking returns replies to the worker with the original InternalIP. If the tunnel route disappears, the worker drops these probes. Incoming pings to the host stay with the host.
+
 To detach a worker, stop new scheduling, drain workloads and verify that volumes have been safely unmounted. Send previewRemove followed by remove with the same clusterID, nodeId, nodeName and nodeIP. Removal stops the dedicated runtime and deletes its node credentials, images, logs and ephemeral data. The cluster operator must handle Node deletion and revoke access separately. Removing or replacing an enrolled package is blocked until detach completes.
 
 ## Development
 
-Run `./packaging/test.sh` on a Debian-based build host with Python 3 and dpkg-deb. Tests exercise the installers without enrolling the host. Push a matching version tag, such as `v1.0.0-1`, to test, rebuild, attest and publish the package. The package has its own version, independent of Kubernetes.
+Run `./packaging/test.sh` on a Debian-based build host with Python 3 and dpkg-deb. Tests exercise the installers without enrolling the host. Push a matching version tag, such as `v1.0.1-1`, to test, rebuild, attest and publish the package. The package has its own version, independent of Kubernetes.
 
 ## License
 

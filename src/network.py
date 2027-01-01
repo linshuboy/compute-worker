@@ -196,6 +196,18 @@ def network_rules(address, peers, bridges, dns, vxlan):
                         "--ctstate", "RELATED,ESTABLISHED", "-j", "ACCEPT")
         yield owned("nat", "POSTROUTING", "-o", TUN, "-s", TRANSIT, "-d", remote,
                     "-j", "SNAT", "--to-source", address)
+        # Keep host pings local. Only probes initiated by this worker for a
+        # registered InternalIP may open a flow. Conntrack reverses both NATs.
+        echo = ("-p", "icmp", "--icmp-type", "8/0")
+        for src in (TRANSIT, address):
+            if local != remote:
+                yield owned("nat", "PREROUTING", "-i", LINK, "-s", src, "-d", local, *echo,
+                            "-j", "DNAT", "--to-destination", remote)
+            yield owned("filter", "FORWARD", *egress, "-s", src, *echo, "-m", "conntrack",
+                        "--ctstate", "NEW", "--ctorigdst", local, "-j", "ACCEPT")
+        # A forged LAN reply may match the generic Internet return path.
+        yield owned("filter", "FORWARD", "-o", LINK, "!", "-i", TUN, "-s", local,
+                    "-p", "icmp", "--icmp-type", "0/0", "-j", "DROP")
         for proto, port in ports:
             match = ("-p", proto, "--dport", str(port))
             if local != remote:

@@ -138,6 +138,48 @@ class NetworkTest(unittest.TestCase):
         self.assertEqual(self.packet("POSTROUTING", network.TRANSIT, REMOTE, "tcp", 6443, network.LINK, network.TUN), WORKER)
         self.assertEqual(self.packet("FORWARD", network.TRANSIT, REMOTE, "tcp", 39999, network.LINK, network.TUN, "ESTABLISHED"), "ACCEPT")
 
+    def ping(self, chain, src, dst, incoming, outgoing, kind="8/0", state="NEW", original=None):
+        return verdict(self.rules, chain, **{"-i": incoming, "-o": outgoing, "-s": src, "-d": dst,
+                                             "-p": "icmp", "--icmp-type": kind, "--ctstate": state,
+                                             "--ctorigdst": original or dst})
+
+    def test_worker_ping_uses_the_permanent_peer_and_existing_reply_path(self):
+        link, tun, transit = network.LINK, network.TUN, network.TRANSIT
+        for local, remote in ((CONTROL, REMOTE), (SECOND, SECOND)):
+            for src in (transit, WORKER):
+                with self.subTest(local=local, src=src):
+                    translated = self.ping("PREROUTING", src, local, link, None)
+                    self.assertEqual(translated, remote if local != remote else None)
+                    self.assertEqual(self.ping("FORWARD", src, remote, link, tun, original=local), "ACCEPT")
+                    self.assertEqual(self.ping("FORWARD", src, remote, link, "eth0", original=local), "DROP")
+                    self.assertEqual(self.ping("FORWARD", src, local, link, "eth0"), "DROP")
+            self.assertEqual(self.ping("POSTROUTING", transit, remote, link, tun), WORKER)
+            self.assertEqual(self.ping("FORWARD", remote, transit, tun, link, "0/0", "ESTABLISHED"), "ACCEPT")
+            self.assertEqual(self.ping("FORWARD", remote, transit, tun, link, "0/0"), "DROP")
+            self.assertEqual(self.ping("FORWARD", local, transit, "eth0", link, "0/0", "ESTABLISHED"), "DROP")
+            self.assertEqual(self.ping("FORWARD", remote, transit, "eth0", link, "0/0", "ESTABLISHED"), "DROP")
+
+    def test_ping_rejects_unmapped_targets_wrong_sources_and_other_types(self):
+        link, tun, transit = network.LINK, network.TUN, network.TRANSIT
+        for kind in ("8/1", "0/0", "3/0", "13/0"):
+            self.assertIsNone(self.ping("PREROUTING", transit, CONTROL, link, None, kind))
+            self.assertEqual(self.ping("FORWARD", transit, REMOTE, link, tun, kind, original=CONTROL), "DROP")
+        for src in ("10.0.0.1", SECOND):
+            self.assertIsNone(self.ping("PREROUTING", src, CONTROL, link, None))
+            self.assertEqual(self.ping("FORWARD", src, REMOTE, link, tun, original=CONTROL), "DROP")
+        self.assertIsNone(self.ping("PREROUTING", transit, "192.168.0.8", link, None))
+        self.assertEqual(self.ping("FORWARD", transit, "192.168.0.8", link, "eth0"), "DROP")
+        self.assertEqual(self.ping("FORWARD", transit, "100.64.0.99", link, tun, original=CONTROL), "DROP")
+        self.assertEqual(self.ping("FORWARD", transit, REMOTE, link, tun), "DROP")
+        self.assertEqual(self.ping("FORWARD", transit, SECOND, link, tun, original=CONTROL), "DROP")
+
+    def test_peer_ping_to_the_host_is_never_redirected(self):
+        for peer in (REMOTE, SECOND):
+            self.assertIsNone(self.ping("PREROUTING", peer, WORKER, network.TUN, None))
+            self.assertIsNone(self.ping("PREROUTING", peer, WORKER, "eth0", None))
+            self.assertIsNone(self.ping("PREROUTING", peer, CONTROL, "eth0", None))
+            self.assertEqual(self.ping("FORWARD", peer, network.TRANSIT, network.TUN, network.LINK), "DROP")
+
     def test_internet_dns_and_private_networks(self):
         for proto in ["udp", "tcp"]:
             self.assertEqual(self.packet("FORWARD", network.TRANSIT, DNS, proto, 53, network.LINK, "eth0"), "ACCEPT")
