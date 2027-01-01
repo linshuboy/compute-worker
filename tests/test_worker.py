@@ -212,6 +212,14 @@ class WorkerTest(unittest.TestCase):
                 self.assertFalse(list(root.glob("*.py")))
                 self.assertIn("/usr/lib/compute-worker/worker.py mounts", worker.units(request())[worker.MOUNTS])
 
+    def test_preview_names_gateway_only_for_workstations(self):
+        with patch.object(Path, "exists", return_value=False), patch.object(worker, "kernel_changes", return_value={}), \
+                patch.object(worker, "hardware", return_value={}), patch.object(worker, "run", return_value=""), \
+                patch.object(worker.network, "network_preview", return_value=[]):
+            for purpose in ("workstation", "server"):
+                plan = worker.preview(dict(request(), purpose=purpose, gpu=False))
+                self.assertEqual(any("compute-gateway" in item for item in plan["changes"]), purpose == "workstation")
+
     def test_workstation_never_records_host_tunables(self):
         with patch.object(Path, "read_text", return_value="999") as read:
             self.assertEqual(worker.kernel_changes("workstation"), {})

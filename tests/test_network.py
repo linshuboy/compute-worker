@@ -19,7 +19,7 @@ PORTS = (4789, 4790)
 
 
 def request():
-    return dict(nodeIP=WORKER, vxlanPort=PORTS[0], controlPlaneIP=CONTROL, controlPlanePort=6443,
+    return dict(purpose="server", nodeIP=WORKER, vxlanPort=PORTS[0], controlPlaneIP=CONTROL, controlPlanePort=6443,
                 peers=[dict(internalIP=CONTROL, tailnetIP=REMOTE), dict(internalIP=SECOND, tailnetIP=SECOND)])
 
 
@@ -68,6 +68,60 @@ class NetworkTest(unittest.TestCase):
                 self.assertIn(DNS, host)
                 self.assertIn(f"dnat to {WORKER}", network.worker_rules(WORKER))
 
+    def test_workstation_has_a_separate_outer_segment_and_peer_policy(self):
+        cfg = dict(request(), purpose="workstation", dns=[DNS])
+        host = network.host_rules(cfg)
+        isolated = network.network_rules(cfg, ["172.19.0.0/16"])
+        for policy in (CONTROL, DNS, "172.19.0.0/16", "@reserved_ports", "@probes"):
+            self.assertIn(policy, isolated)
+            self.assertNotIn(policy, host)
+        self.assertIn(network.WAN_IP, host)
+        self.assertIn(network.WAN_IP, isolated)
+        self.assertIn(network.WAN, isolated)
+        self.assertNotIn(network.TUN, isolated)
+        self.assertNotIn(network.TRANSIT, host)
+        self.assertNotIn(network.MARK, isolated)
+        self.assertIn(f"ip saddr != {network.WAN_IP} drop", host)
+        self.assertIn(f'ip daddr {network.TAILNET} oifname != "{network.TUN}" drop', host)
+        self.assertIn('ip saddr @peers meta l4proto . th dport @services dnat', host)
+        self.assertIn(f"snat to {network.WAN_IP}", isolated)
+        with self.assertRaises(KeyError):
+            network.workstation({})
+        with self.assertRaises(RuntimeError):
+            network.workstation({"purpose": "unknown"})
+
+    def test_gateway_preflight_reserves_second_subnet(self):
+        interfaces = [{"ifname": network.TUN, "addr_info": [{"local": WORKER, "prefixlen": 32}]},
+                      {"ifname": "eth0", "addr_info": [{"local": network.HOST_IP, "prefixlen": 30}]}]
+        with patch.object(network.shutil, "which", return_value="/mock"), \
+                patch.object(Path, "exists", return_value=False), patch.object(Path, "read_text", return_value="1"), \
+                patch.object(network, "net_run", return_value=json.dumps(interfaces)), \
+                patch.object(network, "tailnet_conflicts", return_value=[]), \
+                patch.object(network, "net_resolvers", return_value=[DNS]), patch.object(network.socket, "socket"):
+            self.assertEqual(network.network_preview(request()), [])
+            self.assertEqual(len(network.network_preview(dict(request(), purpose="workstation"))), 1)
+
+    def test_failed_start_does_not_take_over_unowned_names(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(network, "NET_ROOT", Path(directory)), \
+                patch.object(network, "net_run") as run:
+            (network.NET_ROOT / "network.json").write_text(json.dumps(request()))
+            run.side_effect = RuntimeError("occupied")
+            with self.assertRaisesRegex(RuntimeError, "occupied"):
+                network.network_main(True)
+            network.network_main(False)
+            run.assert_called_once_with("ip", "netns", "add", network.NS)
+
+    def test_recycled_uplink_index_from_an_earlier_boot_does_not_authorize_deletion(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(network, "NET_ROOT", Path(directory)), \
+                patch.object(network, "net_run", return_value=json.dumps([dict(ifname=network.LINK, ifindex=7)])) as run:
+            owner = network.NET_ROOT / "active-link"
+            for identity in ("previous-boot:7", network.activation_id(8)):
+                owner.write_text(identity)
+                with self.assertRaises(RuntimeError):
+                    network.network_main(False)
+                self.assertTrue(owner.exists())
+            self.assertTrue(all(c.args == ("ip", "-j", "link", "show") for c in run.call_args_list))
+
     def test_only_approved_uplink_packets_can_cross_docker_drop(self):
         self.assertEqual(len(network.HOOKS), 2)
         for hook in network.HOOKS:
@@ -108,7 +162,7 @@ class NetworkTest(unittest.TestCase):
             network.network_update_peers(req)
             run.assert_not_called()
             self.assertEqual(json.loads(path.read_text()), req)
-            (network.NET_ROOT / "active-nft").touch()
+            (network.NET_ROOT / "active-nft").write_text(network.activation_id())
             network.network_update_peers(request())
             run.assert_called_once_with("nft", "-f", "-", script=network.peer_elements(network.peer_addresses(request())))
             self.assertEqual(json.loads(path.read_text()), request())
@@ -123,12 +177,31 @@ class NetworkTest(unittest.TestCase):
             self.assertEqual(json.loads(path.read_text()), request())
             self.assertFalse(path.with_suffix(".tmp").exists())
 
+    def test_live_gateway_membership_is_narrowed_and_restored_on_failure(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(network, "NET_ROOT", Path(directory)), \
+                patch.object(network, "net_run") as run:
+            path = network.NET_ROOT / "network.json"
+            installed = dict(request(), purpose="workstation")
+            path.write_text(json.dumps(installed))
+            (network.NET_ROOT / "active-nft").write_text(network.activation_id())
+            run.side_effect = ["", "", RuntimeError("host failed"), "", ""]
+            new = dict(internalIP="100.64.1.5", tailnetIP="100.64.1.5")
+            with self.assertRaisesRegex(RuntimeError, "host failed"):
+                network.network_update_peers(dict(installed, peers=[installed["peers"][0], new]))
+            calls = run.call_args_list
+            self.assertEqual([network.NET_GATE in c.args for c in calls], [False, True, False, True, False])
+            self.assertNotIn(SECOND, calls[0].kwargs["script"])
+            self.assertNotIn(new["tailnetIP"], calls[0].kwargs["script"])
+            self.assertIn(new["tailnetIP"], calls[1].kwargs["script"])
+            self.assertIn(SECOND, calls[-1].kwargs["script"])
+            self.assertEqual(json.loads(path.read_text()), installed)
+
     def test_failed_config_replace_restores_kernel_membership(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(network, "NET_ROOT", Path(directory)), \
                 patch.object(network, "net_run") as run:
             path = network.NET_ROOT / "network.json"
             path.write_text(json.dumps(request()))
-            (network.NET_ROOT / "active-nft").touch()
+            (network.NET_ROOT / "active-nft").write_text(network.activation_id())
             with patch.object(Path, "replace", side_effect=OSError()), self.assertRaises(OSError):
                 network.network_update_peers(dict(request(), peers=request()["peers"][:1]))
             self.assertEqual(run.call_count, 2)

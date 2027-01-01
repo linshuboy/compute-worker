@@ -7,7 +7,7 @@ A small Debian package for enrolling a Linux server or workstation as an externa
 - Debian or Ubuntu on Linux amd64, systemd, cgroup v2 with swap accounting, IPv4 forwarding already enabled and an active tailscale0 interface.
 - The cluster must have compatible Cilium VXLAN networking, reachable Tailscale peers on the permanent nodes, a working bootstrap and certificate approval flow, and access controls for external workers. This tool does not configure the control plane.
 - Optional NVIDIA GPU support requires a working host driver, NVML, the NVIDIA CDI hook and a device plugin in the cluster.
-- Use trusted nodes and a trusted cluster. Enrollment runs as root, creates systemd units, a dedicated veth and private nftables tables with two marked iptables forwarding hooks, and shares the kernel with the host. Separate network and mount namespaces do not provide a virtual machine security boundary.
+- Use trusted nodes and a trusted cluster. Enrollment runs as root, creates systemd units, dedicated veth links and private nftables tables with two marked iptables forwarding hooks, and shares the kernel with the host. Separate network and mount namespaces do not provide a virtual machine security boundary.
 
 ## Install and verify
 
@@ -15,8 +15,8 @@ Download the Debian package and SHA256SUMS from the [release](https://github.com
 
 ```sh
 sha256sum -c SHA256SUMS
-gh attestation verify compute-worker_1.1.0-1_amd64.deb --repo linshuboy/compute-worker
-sudo dpkg -i compute-worker_1.1.0-1_amd64.deb
+gh attestation verify compute-worker_1.2.0-1_amd64.deb --repo linshuboy/compute-worker
+sudo dpkg -i compute-worker_1.2.0-1_amd64.deb
 ```
 
 Use the standard input of `sudo -n /usr/sbin/compute-worker` from a trusted provisioning client. Each invocation accepts one JSON object. Successful calls print one JSON document, errors go to stderr with a nonzero exit code. Diagnostics and previews are in Chinese. Keep bootstrap credentials out of shell arguments, logs and source control.
@@ -39,11 +39,14 @@ The worker can ping the registered InternalIP of a permanent node. IPv4 Echo Req
 
 ## Networking
 
-The worker requires nftables and iptables. It does not enable IPv4 forwarding on the host. Keep packet mark bit `0x20000000` free on the dedicated worker link. In the host namespace, the `ip compute_worker` table filters this link and translates cluster addresses before routing. Two marked FORWARD hooks work with a default DROP policy. The worker namespace owns its transit NAT. Keep both tables managed exclusively by the package. Do not flush the host firewall.
+The worker requires nftables and iptables. It does not enable IPv4 forwarding on the host. Keep packet mark bit `0x20000000` free on the dedicated worker link. Two marked FORWARD hooks work with a default DROP policy. The worker namespace owns its transit NAT. Keep the package's private nftables tables intact. Do not flush the host firewall.
+
+- On a workstation the path is `compute-worker` ↔ `compute-gateway` ↔ host. The gateway handles address translation and worker traffic policy in its own network namespace. It adds a second veth pair and uses the kernel's forwarding path, with no extra daemon or Tailscale identity. Reserve both `169.254.231.0/30` and `169.254.232.0/30`.
+- On a server the path is `compute-worker` ↔ host. The host handles translation and filtering directly. Reserve `169.254.231.0/30` only.
 
 Only enrolled peers can reach the VXLAN, kubelet and health transports. The control plane uses the permanent node address. Direct worker traffic stays on Tailscale even when peers share a physical network. Dropping a tunnel route blocks the affected cluster path. The host retains its own SSH, ICMP and desktop routing. Configure the tailnet to allow the required protocols in both directions.
 
-For membership changes, the cluster owns the `kube-system/compute-worker-peers` ConfigMap and a one-shot notification Job per node. The Job references the ConfigMap, sets no API token, and writes only a wakeup to the dedicated events directory. A systemd path unit activates a one-shot command. It reads the current ConfigMap through the existing local API proxy with the kubelet certificate, checks the node identity and updates the two peer sets atomically. The Job verifies the acknowledged SHA-256 digest of the nodes JSON. No SSH credentials or persistent agent are needed. Offline nodes need to reconnect before a new authorization set can take effect.
+For membership changes, the cluster owns the `kube-system/compute-worker-peers` ConfigMap and a one-shot notification Job per node. The Job references the ConfigMap, sets no API token, and writes only a wakeup to the dedicated events directory. A systemd path unit activates a one-shot command. It reads the current ConfigMap through the existing local API proxy with the kubelet certificate, checks the node identity and updates peer membership in the relevant namespaces. The Job verifies the acknowledged SHA-256 digest of the nodes JSON. No SSH credentials or persistent agent are needed. Offline nodes need to reconnect before a new authorization set can take effect.
 
 ## Detach
 
@@ -51,7 +54,7 @@ To detach a worker, stop new scheduling, drain workloads and verify that volumes
 
 ## Development
 
-Run `./packaging/test.sh` on a Debian-based build host with Python 3 and dpkg-deb. Tests exercise the installers without enrolling the host. Run [the packet test](tests/network_netns.py) only in a disposable network-isolated container as described in its header. Push a matching version tag, such as `v1.1.0-1`, to test, rebuild, attest and publish the package. The package has its own version, independent of Kubernetes.
+Run `./packaging/test.sh` on a Debian-based build host with Python 3 and dpkg-deb. Tests exercise the installers without enrolling the host. Run [the packet test](tests/network_netns.py) only in a disposable network-isolated container as described in its header. Push a matching version tag, such as `v1.2.0-1`, to test, rebuild, attest and publish the package. The package has its own version, independent of Kubernetes.
 
 ## License
 

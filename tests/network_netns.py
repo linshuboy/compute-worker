@@ -20,11 +20,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import network
 
 
-A, B, CONTROL = "100.64.0.1", "100.64.0.2", "100.64.0.3"
+A, B, C, D = ("100.64.0." + str(i) for i in range(1, 5))
+CONTROL, PUBLIC = "100.64.0.5", "203.0.113.42"
 INTERNAL, LAN = "192.0.2.10", "192.168.20.2"
 VXLAN = 4790
-HOST = {A: "a", B: "b"}
-WORKER = {A: "worker-a", B: "worker-b"}
+HOST = {A: "a", B: "b", C: "c", D: "d"}
+WORKER = {node: "worker-" + host for node, host in HOST.items()}
+STATIONS = (A, B)
+
+
+def firewall(node):
+    return WORKER[node] + "-gw" if node in STATIONS else HOST[node]
 
 
 def run(ns, *args):
@@ -36,21 +42,45 @@ def ip(ns, *args):
     return run(ns, "ip", *args)
 
 
-def link(left, left_if, left_addr, right, right_if, right_addr):
-    ip(None, "link", "add", left_if, "netns", left, "type", "veth",
-       "peer", "name", right_if, "netns", right)
-    for ns, dev, addr in ((left, left_if, left_addr), (right, right_if, right_addr)):
-        ip(ns, "addr", "add", addr, "dev", dev)
-        ip(ns, "link", "set", dev, "up")
+def connect(ns, dev, address, switch):
+    port = switch + ns
+    ip(None, "link", "add", port, "type", "veth", "peer", "name", dev, "netns", ns)
+    ip(None, "link", "set", port, "master", switch, "up")
+    ip(ns, "addr", "add", address, "dev", dev)
+    ip(ns, "link", "set", dev, "up")
+
+
+def topology():
+    for switch in ("overlay", "physical"):
+        ip(None, "link", "add", switch, "type", "bridge")
+        ip(None, "link", "set", switch, "up")
+    for ns in (*HOST.values(), "control", "lan"):
+        ip(None, "netns", "add", ns)
+        ip(ns, "link", "set", "lo", "up")
+    connect("control", network.TUN, CONTROL + "/10", "overlay")
+    connect("lan", "eth0", LAN + "/24", "physical")
+    # Simulated public and misrouted cluster destinations terminate on the LAN.
+    for addr in (PUBLIC, CONTROL, INTERNAL, B):
+        ip("lan", "addr", "add", addr + "/32", "dev", "lo")
+    ip("lan", "route", "add", "default", "via", "192.168.20.11")
+    for i, (node, host) in enumerate(HOST.items(), 1):
+        connect(host, network.TUN, node + "/10", "overlay")
+        connect(host, "lan0", f"192.168.20.{i + 10}/24", "physical")
+        ip(host, "route", "add", "default", "via", LAN)
+        run(host, "sysctl", "-qw", "net.ipv4.ip_forward=1")
+        run(host, "iptables", "-P", "FORWARD", "DROP")
+        run(host, "nft", "add", "table", "ip", "unrelated")
+        run(host, "nft", "add", "chain", "ip", "unrelated", "retained")
 
 
 def configure(node, action, others=()):
-    # Both hosts share the container's filesystem. Give each its own worker
+    # Hosts share the container's filesystem. Give each its own worker
     # namespace name and state directory while running the production entrypoints.
     peers = [dict(internalIP=INTERNAL, tailnetIP=CONTROL)]
     peers.extend(dict(internalIP=addr, tailnetIP=addr) for addr in others)
-    # B has no resolver outside the overlay, exercising an empty resolver set.
-    req = dict(nodeIP=node, peers=peers, dns=[LAN] if node == A else [A], vxlanPort=VXLAN)
+    purpose = "workstation" if node in STATIONS else "server"
+    # Only A has a resolver outside the overlay, exercising both DNS paths.
+    req = dict(nodeIP=node, purpose=purpose, peers=peers, dns=[LAN] if node == A else [A], vxlanPort=VXLAN)
     run(HOST[node], "python3", "-B", "-c",
         "from tests.network_netns import apply_config; apply_config()", WORKER[node], action, json.dumps(req))
 
@@ -58,6 +88,7 @@ def configure(node, action, others=()):
 def apply_config():
     network.NS, action, raw = sys.argv[1:]
     network.NET_ROOT = Path("/tmp") / network.NS
+    network.NET_GATE = network.NS + "-gw"
     if action == "up":
         network.NET_ROOT.mkdir(exist_ok=True)
         (network.NET_ROOT / "network.json").write_text(raw)
@@ -93,8 +124,6 @@ class KernelNetwork(unittest.TestCase):
             server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             server.bind(("", port))
             server.listen()
-            if src == "b":
-                client.bind((CONTROL, 0))
             if expected is None:
                 with self.assertRaises((TimeoutError, ConnectionRefusedError)):
                     client.connect((dst, port))
@@ -103,14 +132,15 @@ class KernelNetwork(unittest.TestCase):
             conn, peer = server.accept()
             with conn:
                 self.assertEqual(peer[0], expected)
-                conn.sendall(b"ok")
-                self.assertEqual(client.recv(2), b"ok")
+                client.sendall(b"GET /healthz HTTP/1.0\r\n\r\n")
+                self.assertEqual(conn.recv(64), b"GET /healthz HTTP/1.0\r\n\r\n")
+                reply = b"HTTP/1.0 200 OK\r\n\r\nok"
+                conn.sendall(reply)
+                self.assertEqual(client.recv(64), reply)
 
     def udp(self, src, dst, port, receiver, expected):
         with endpoint(receiver, socket.SOCK_DGRAM) as server, endpoint(src, socket.SOCK_DGRAM) as client:
             server.bind(("", port))
-            if src == "b":
-                client.bind((CONTROL, 0))
             if src == "lan":
                 client.bind((B, 0))
             client.sendto(b"probe", (dst, port))
@@ -134,62 +164,106 @@ class KernelNetwork(unittest.TestCase):
             packet, peer = sock.recvfrom(64)
             self.assertEqual((peer[0], packet[20:]), (dst, bytes.fromhex("0000 fffd 0001 0001")))
 
-    def rules(self, ns, expected_peers):
+    def rules(self, node, expected_peers):
+        ns = firewall(node)
         table = json.loads(run(ns, "nft", "-j", "list", "table", "ip", network.TABLE))
         peers = next(item["set"] for item in table["nftables"] if item.get("set", {}).get("name") == "peers")
         self.assertCountEqual(peers["elem"], expected_peers)
-        hooks = run(ns, "iptables", "-S", "FORWARD").splitlines()
-        self.assertEqual(hooks[0], "-P FORWARD DROP")
-        self.assertEqual(len(hooks[1:]), 2)
-        return sum("rule" in item for item in table["nftables"])
+        cluster_count = sum("rule" in item for item in table["nftables"])
+        if node not in STATIONS:
+            return cluster_count, None
+        host = json.loads(run(HOST[node], "nft", "-j", "list", "table", "ip", network.TABLE))
+        edge = next(item["set"] for item in host["nftables"] if item.get("set", {}).get("name") == "peers")
+        self.assertCountEqual(edge["elem"], expected_peers)
+        return cluster_count, sum("rule" in item for item in host["nftables"])
+
+    def host_state(self, host):
+        return (run(host, "sysctl", "-n", "net.ipv4.ip_forward", "net.ipv4.conf.all.forwarding",
+                    "net.ipv4.conf.default.forwarding", "net.ipv4.conf.all.accept_local"),
+                ip(host, "-4", "route", "show", "default"),
+                ip(host, "-4", "rule", "show"),
+                run(host, "nft", "list", "table", "ip", "unrelated"),
+                run(host, "iptables", "-S", "FORWARD"))
+
+    def pair(self, left, right):
+        for src, dst in ((left, right), (right, left)):
+            for port in (10250, 4240):
+                self.tcp(WORKER[src], dst, port, WORKER[dst], src)
+            self.udp(WORKER[src], dst, VXLAN, WORKER[dst], src)
+            self.ping(WORKER[src], dst)
+
+        # Real Linux VXLAN devices carry the inner ICMP frames in both directions.
+        for local, remote, overlay in ((left, right, "10.9.0.1"), (right, left, "10.9.0.2")):
+            ns = WORKER[local]
+            ip(ns, "link", "add", "vx", "type", "vxlan", "id", "17", "local", local,
+               "remote", remote, "dstport", str(VXLAN), "dev", network.PEER)
+            ip(ns, "addr", "add", overlay + "/24", "dev", "vx")
+            ip(ns, "link", "set", "vx", "up")
+        self.ping(WORKER[left], "10.9.0.2")
+        self.ping(WORKER[right], "10.9.0.1")
+        self.tcp(WORKER[left], "10.9.0.2", 8080, WORKER[right], "10.9.0.1")
+        self.tcp(WORKER[right], "10.9.0.1", 8080, WORKER[left], "10.9.0.2")
+        for node in (left, right):
+            ip(WORKER[node], "link", "del", "vx")
+        print("bidirectional TCP, ICMP and Linux VXLAN with HTTP:", HOST[left], HOST[right])
 
     def test_dataplane(self):
         if not Path("/.dockerenv").exists() or [p.name for p in Path("/sys/class/net").iterdir()] != ["lo"]:
             self.fail("Run in a disposable Docker container with --network none and unshare -mpnf --mount-proc")
-        for ns in ("a", "b", "lan"):
-            ip(None, "netns", "add", ns)
-            ip(ns, "link", "set", "lo", "up")
-        link("a", network.TUN, A + "/10", "b", network.TUN, B + "/10")
-        link("a", "lan0", "192.168.20.1/24", "lan", "eth0", LAN + "/24")
-        ip("lan", "route", "add", "default", "via", "192.168.20.1")
-        ip("a", "route", "add", "default", "via", LAN)
-        ip("b", "addr", "add", CONTROL + "/32", "dev", network.TUN)
-        # The LAN can answer both identities if a missing route leaks packets.
-        for addr in (CONTROL, INTERNAL, B):
-            ip("lan", "addr", "add", addr + "/32", "dev", "lo")
-        for host in HOST.values():
-            run(host, "sysctl", "-qw", "net.ipv4.ip_forward=1")
-            run(host, "iptables", "-P", "FORWARD", "DROP")
-        configure(A, "up")
-        configure(B, "up", [A])
+        topology()
+        baseline = {ns: self.host_state(ns) for ns in HOST.values()}
+        for node in HOST:
+            configure(node, "up")
         wa, wb = WORKER[A], WORKER[B]
-        self.tcp(wa, INTERNAL, 6443, "b", A)
-        self.tcp("b", A, 10250, wa, INTERNAL)
-        self.udp("b", A, VXLAN, wa, INTERNAL)
-        self.ping(wa, INTERNAL)
         self.tcp(wa, B, 4240, wb, None)
         self.tcp(wb, A, 10250, wa, None)
         self.udp(wb, A, VXLAN, wa, None)
         self.ping(wa, B, allowed=False)
+        for node in (A, C):
+            ns = WORKER[node]
+            self.tcp(ns, INTERNAL, 6443, "control", node)
+            self.tcp("control", node, 10250, ns, INTERNAL)
+            self.udp("control", node, VXLAN, ns, INTERNAL)
+            self.ping(ns, INTERNAL)
+            self.tcp(ns, LAN, 443, "lan", None)
+            for probe in (self.udp, self.tcp):
+                probe(ns, LAN, 53, "lan", "192.168.20.11" if node == A else None)
+            self.tcp(ns, PUBLIC, 80, "lan", "192.168.20.11" if node == A else "192.168.20.13")
 
-        counts = [self.rules("a", [CONTROL])]
-        expanded = [B] + [f"100.65.0.{i}" for i in range(1, 201)]
-        for others in ([B], expanded):
-            configure(A, "update", others)
-            counts.append(self.rules("a", [CONTROL, *others]))
-            for src, dst in ((A, B), (B, A)):
-                for port in (10250, 4240):
-                    self.tcp(WORKER[src], dst, port, WORKER[dst], src)
-                self.udp(WORKER[src], dst, VXLAN, WORKER[dst], src)
-                self.ping(WORKER[src], dst)
-        self.assertEqual(len(set(counts)), 1, counts)
-        print("host nft rules for 1, 2 and 202 peers:", counts)
+        # A simulated Docker published port redirects a permitted public
+        # destination to a forbidden LAN server in the host namespace.
+        run("a", "nft", "add", "table", "ip", "docker_sim")
+        run("a", "nft", "add", "chain", "ip", "docker_sim", "published",
+            "{ type nat hook prerouting priority dstnat; }")
+        run("a", "nft", "add", "rule", "ip", "docker_sim", "published", "iifname", network.LINK,
+            "ip", "daddr", PUBLIC, "tcp", "dport", "8080", "counter", "dnat", "to", LAN)
+        self.tcp(wa, PUBLIC, 8080, "lan", None)
+        self.assertIn("counter packets 1 ", run("a", "nft", "list", "chain", "ip", "docker_sim", "published"))
+        run("a", "nft", "delete", "table", "ip", "docker_sim")
+        self.tcp(wa, PUBLIC, 8080, "lan", "192.168.20.11")
+
+        counts = {node: [self.rules(node, [CONTROL])] for node in HOST}
+        expanded = [f"100.65.0.{i}" for i in range(1, 201)]
+        for extra in ([], expanded):
+            for node in HOST:
+                others = [remote for remote in HOST if remote != node] + extra
+                configure(node, "update", others)
+                counts[node].append(self.rules(node, [CONTROL, *others]))
+        for node, host in HOST.items():
+            self.assertEqual(len(set(counts[node])), 1, counts[node])
+            hooks = run(host, "iptables", "-S", "FORWARD").splitlines()
+            self.assertEqual(hooks[0], "-P FORWARD DROP")
+            self.assertEqual(len(hooks[1:]), 2)
+            self.assertEqual(self.host_state(host)[:-1], baseline[host][:-1])
+            self.assertEqual(Path("/run/netns", WORKER[node] + "-gw").exists(), node in STATIONS)
+            print(host, "(cluster, extra host) rules for 1, 4, 204 peers", counts[node])
+        for pair in ((A, B), (A, C), (C, D)):
+            self.pair(*pair)
         self.tcp(wa, B, 22, wb, None)
+        self.tcp(wa, B, 6443, wb, None)
+        self.tcp(wa, CONTROL, 6443, "control", None)
         self.udp(wa, B, 4789, wb, None)
         self.udp(wb, A, 53, "a", None)
-        self.tcp(wa, LAN, 443, "lan", None)
-        self.udp(wa, LAN, 53, "lan", "192.168.20.1")
-
         # Spoof an otherwise authorized permanent host over the worker link.
         # A packet that escaped host A would pass B's ingress authorization.
         run(wa, "nft", "add", "table", "ip", "spoof")
@@ -200,23 +274,11 @@ class KernelNetwork(unittest.TestCase):
         run(wa, "nft", "delete", "table", "ip", "spoof")
         self.udp(wa, B, VXLAN, wb, A)
         # A valid source address arriving from the LAN must not reach the uplink.
-        self.udp("lan", network.TRANSIT, VXLAN, wa, None)
-
-        # Exercise the actual Linux VXLAN device and encapsulated ICMP.
-        for local, remote, overlay in ((A, B, "10.9.0.1"), (B, A, "10.9.0.2")):
-            ns = WORKER[local]
-            ip(ns, "link", "add", "vx", "type", "vxlan", "id", "17", "local", local,
-               "remote", remote, "dstport", str(VXLAN), "dev", network.PEER)
-            ip(ns, "addr", "add", overlay + "/24", "dev", "vx")
-            ip(ns, "link", "set", "vx", "up")
-        self.ping(wa, "10.9.0.2")
-        self.ping(wb, "10.9.0.1")
-        for ns in (wa, wb):
-            ip(ns, "link", "del", "vx")
+        self.udp("lan", network.WAN_IP, VXLAN, wa, None)
 
         # Drop the route to the overlay. A real server is reachable via LAN.
         ip("a", "route", "del", str(network.TAILNET), "dev", network.TUN)
-        self.tcp("a", B, 10250, "lan", "192.168.20.1")
+        self.tcp("a", B, 10250, "lan", "192.168.20.11")
         self.tcp(wa, B, 10250, "lan", None)
         self.tcp(wa, INTERNAL, 6443, "lan", None)
         self.udp(wa, B, VXLAN, "lan", None)
@@ -227,22 +289,47 @@ class KernelNetwork(unittest.TestCase):
         configure(A, "down")
         configure(A, "restart")
         self.tcp(wa, B, 10250, wb, A)
-        self.assertEqual(self.rules("a", [CONTROL, *expanded]), counts[0])
-        configure(A, "update")
-        self.rules("a", [CONTROL])
+        self.assertEqual(self.rules(A, [CONTROL, B, C, D, *expanded]), counts[A][0])
+        # Revoke B while a UDP flow in conntrack is already established.
+        with endpoint(wb, socket.SOCK_DGRAM) as server, endpoint(wa, socket.SOCK_DGRAM) as client:
+            server.bind(("", VXLAN))
+            client.connect((B, VXLAN))
+            client.send(b"authorized")
+            payload, peer = server.recvfrom(32)
+            self.assertEqual((payload, peer[0]), (b"authorized", A))
+            server.sendto(b"ok", peer)
+            self.assertEqual(client.recv(32), b"ok")
+            configure(A, "update")
+            self.rules(A, [CONTROL])
+            client.send(b"revoked")
+            with self.assertRaises(TimeoutError):
+                server.recvfrom(32)
+            server.sendto(b"revoked", peer)
+            with self.assertRaises(TimeoutError):
+                client.recv(32)
+
         self.tcp(wa, B, 10250, wb, None)
         self.udp(wb, A, VXLAN, wa, None)
-        self.tcp(wa, INTERNAL, 6443, "b", A)
-        # Without the nft guard the iptables hooks alone must never bypass DROP.
-        run("a", "nft", "delete", "table", "ip", network.TABLE)
+        self.tcp(wa, INTERNAL, 6443, "control", A)
+        # Losing the dedicated gateway guard must also close the path while
+        # the host still has both scoped FORWARD hooks.
+        run(firewall(A), "nft", "delete", "table", "ip", network.TABLE)
         self.udp(wa, LAN, 53, "lan", None)
-        self.udp("lan", network.TRANSIT, VXLAN, wa, None)
+        self.udp("control", A, VXLAN, wa, None)
+        # Without the nft guard the iptables hooks alone must never bypass DROP.
+        for node in (B, C):
+            run(HOST[node], "nft", "delete", "table", "ip", network.TABLE)
+            self.udp(WORKER[node], CONTROL, VXLAN, "control", None)
+            self.udp("control", node, VXLAN, WORKER[node], None)
         for node, host in HOST.items():
             configure(node, "down")
             self.assertFalse(Path("/run/netns", WORKER[node]).exists())
+            self.assertFalse(Path("/run/netns", WORKER[node] + "-gw").exists())
             self.assertNotIn(network.LINK, ip(host, "link", "show"))
             self.assertNotIn(network.TABLE, run(host, "nft", "list", "tables"))
-            self.assertEqual(run(host, "iptables", "-S", "FORWARD").strip(), "-P FORWARD DROP")
+            self.assertNotIn(network.HOST_IP, ip(host, "addr", "show"))
+            self.assertNotIn(network.TRANSIT, ip(host, "route", "show"))
+            self.assertEqual(self.host_state(host), baseline[host])
 
 
 if __name__ == "__main__":

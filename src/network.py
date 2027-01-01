@@ -9,6 +9,10 @@ import subprocess
 import sys
 
 NS = "compute-worker"
+NET_GATE = "compute-gateway"
+WAN = "cw-wan"
+HOST_IP = "169.254.232.1"
+WAN_IP = "169.254.232.2"
 LINK = "cw-uplink"
 PEER = "cw-node"
 GATEWAY = "169.254.231.1"
@@ -102,6 +106,8 @@ def network_preview(req):
     if any(path.exists() for path in (NET_DNS.parent, NET_UNIT, Path("/run/netns") / NS,
                                       Path("/sys/class/net") / LINK, Path("/sys/class/net") / PEER)):
         conflicts.append("节点专用网络名称被占用")
+    if workstation(req) and (Path("/run/netns") / NET_GATE).exists():
+        conflicts.append("专用网关名称已被占用")
     if table_exists():
         conflicts.append("节点专用防火墙表已被占用")
     if Path("/proc/sys/net/ipv4/ip_forward").read_text().strip() != "1":
@@ -113,8 +119,9 @@ def network_preview(req):
         conflicts.append("工作节点必须使用 tailscale0 的本地 IPv4")
     else:
         conflicts.extend(tailnet_conflicts(req))
+    segments = (GATEWAY, HOST_IP) if workstation(req) else (GATEWAY,)
     if any(ipaddress.ip_network(f"{a['local']}/{a['prefixlen']}", strict=False).overlaps(
-            ipaddress.ip_network(f"{GATEWAY}/30", strict=False)) for a in local):
+            ipaddress.ip_network(f"{gateway}/30", strict=False)) for a in local for gateway in segments):
         conflicts.append("专用互联地址段已被占用")
     if not net_resolvers():
         conflicts.append("缺少节点可用的上游 IPv4 DNS")
@@ -135,7 +142,8 @@ def network_install(req):
     NET_DNS.write_text("".join(f"nameserver {addr}\n" for addr in resolvers))
     NET_DNS.chmod(0o644)
     (NET_ROOT / "network.json").write_text(json.dumps({
-        "nodeIP": req["nodeIP"], "peers": req["peers"], "dns": resolvers, "vxlanPort": vxlan,
+        "purpose": req["purpose"], "nodeIP": req["nodeIP"], "peers": req["peers"],
+        "dns": resolvers, "vxlanPort": vxlan,
     }))
     NET_UNIT.write_text(f"""[Unit]
 Description=Linux compute network namespace
@@ -202,6 +210,56 @@ def peer_elements(peers):
                    for name, items in members.items())
 
 
+def workstation(cfg):
+    if cfg["purpose"] not in ("workstation", "server"):
+        raise RuntimeError("工作节点网络需要指定用途")
+    return cfg["purpose"] == "workstation"
+
+
+def host_rules(cfg):
+    address = str(ipaddress.IPv4Address(cfg["nodeIP"]))
+    ports = ", ".join(f"{proto} . {port}" for proto, port in transport(vxlan_port(cfg)))
+    peers = ", ".join(remote for _, remote in peer_addresses(cfg))
+    # Only the gateway's translated address may cross the new uplink. Routing
+    # decisions happen here, so check the real tunnel before allowing forwarding.
+    return f"""create table ip {TABLE}
+table ip {TABLE} {{
+    set peers {{ type ipv4_addr; elements = {{ {peers} }}; }}
+    set services {{ type inet_proto . inet_service; elements = {{ {ports} }}; }}
+
+    chain local_input {{
+        type filter hook input priority filter - 1;
+        iifname "{LINK}" drop
+    }}
+    chain forward {{
+        type filter hook forward priority filter - 1;
+        iifname "{LINK}" ip saddr != {WAN_IP} drop
+        iifname "{LINK}" ct direction original ct status dnat drop
+        iifname "{LINK}" ip daddr {TAILNET} oifname != "{TUN}" drop
+        iifname "{LINK}" oifname "{TUN}" ip daddr != @peers drop
+        iifname "{LINK}" meta mark set meta mark | {MARK} accept
+        oifname "{LINK}" iifname "{TUN}" ip saddr @peers ip daddr {WAN_IP} ct status dnat,snat meta mark set meta mark | {MARK} accept
+        oifname "{LINK}" iifname != "{TUN}" ip saddr != {TAILNET} ip daddr {WAN_IP} ct direction reply ct state established,related meta mark set meta mark | {MARK} accept
+        oifname "{LINK}" drop
+    }}
+    chain clear_mark {{
+        type filter hook forward priority filter + 1;
+        iifname "{LINK}" meta mark set meta mark & {CLEAR}
+        oifname "{LINK}" meta mark set meta mark & {CLEAR}
+    }}
+    chain incoming {{
+        type nat hook prerouting priority dstnat - 1;
+        iifname "{TUN}" ip daddr {address} ip saddr @peers meta l4proto . th dport @services dnat to {WAN_IP}
+    }}
+    chain outgoing {{
+        type nat hook postrouting priority srcnat - 1;
+        iifname "{LINK}" ip saddr {WAN_IP} oifname "{TUN}" snat to {address}
+        iifname "{LINK}" ip saddr {WAN_IP} oifname != "{TUN}" masquerade
+    }}
+}}
+"""
+
+
 def network_rules(cfg, bridges):
     peers = peer_addresses(cfg)
     address = str(ipaddress.IPv4Address(cfg["nodeIP"]))
@@ -214,6 +272,27 @@ def network_rules(cfg, bridges):
     nodes = ", ".join(local for local, _ in permanent)
     outbound = ", ".join(f"{local} : {remote}" for local, remote in permanent)
     inbound = ", ".join(f"{remote} : {local}" for local, remote in permanent)
+    gateway = workstation(cfg)
+    outside = WAN if gateway else TUN
+    uplink = WAN_IP if gateway else address
+    # The gateway has one upstream interface. The host checks the actual
+    # tunnel route while the gateway authorizes individual peers.
+    tunnel_out = f'oifname "{outside}" ip daddr {TAILNET}'
+    tunnel_in = f'iifname "{outside}" ip saddr {TAILNET}'
+    ordinary_in = f'ip saddr != {TAILNET}' if gateway else f'iifname != "{TUN}" ip saddr != {TAILNET}'
+    deny_tunnel = f'ip daddr {TAILNET}' if gateway else f'oifname "{TUN}"'
+    approve = "accept" if gateway else f"meta mark set meta mark | {MARK} accept"
+    clear_chain = "" if gateway else f"""    chain clear_mark {{
+        type filter hook forward priority filter + 1;
+        iifname "{LINK}" meta mark set meta mark & {CLEAR}
+        oifname "{LINK}" meta mark set meta mark & {CLEAR}
+    }}
+"""
+    if gateway:
+        outgoing = f'iifname "{LINK}" oifname "{WAN}" snat to {WAN_IP}'
+    else:
+        outgoing = f"""iifname "{LINK}" ip saddr {TRANSIT} oifname "{TUN}" snat to {address}
+        iifname "{LINK}" ip saddr {TRANSIT} oifname != "{TUN}" masquerade"""
     # Cilium TC can inject VXLAN after the namespace SNAT hook. Check the
     # uplink itself, including the native node source, before any host ACCEPT.
     return f"""create table ip {TABLE}
@@ -238,8 +317,8 @@ table ip {TABLE} {{
         oifname "{LINK}" goto to_worker
     }}
     chain from_worker {{
-        oifname "{TUN}" ip saddr {{ {TRANSIT}, {address} }} ip daddr @peers goto cluster
-        oifname "{TUN}" drop
+        {tunnel_out} ip saddr {{ {TRANSIT}, {address} }} ip daddr @peers goto cluster
+        {deny_tunnel} drop
         ip saddr != {TRANSIT} drop
         meta l4proto . th dport @reserved_ports drop
         ip daddr @nodes drop
@@ -256,41 +335,113 @@ table ip {TABLE} {{
     }}
     chain to_worker {{
         ip daddr != {TRANSIT} drop
-        iifname "{TUN}" ip saddr @peers ct direction reply ct state established,related goto permit
-        iifname "{TUN}" ip saddr @peers ct original ip daddr {address} ct status dnat meta l4proto . th dport @services goto permit
-        iifname != "{TUN}" ip saddr != {TAILNET} ip saddr != @nodes ct direction reply ct state established,related goto permit
+        {tunnel_in} ip saddr @peers ct direction reply ct state established,related goto permit
+        {tunnel_in} ip saddr @peers ct original ip daddr {uplink} ct status dnat meta l4proto . th dport @services goto permit
+        {ordinary_in} ip saddr != @nodes ct direction reply ct state established,related goto permit
         drop
     }}
     chain permit {{
-        meta mark set meta mark | {MARK} accept
+        {approve}
     }}
-    chain clear_mark {{
-        type filter hook forward priority filter + 1;
-        iifname "{LINK}" meta mark set meta mark & {CLEAR}
-        oifname "{LINK}" meta mark set meta mark & {CLEAR}
-    }}
-    chain prerouting {{
+{clear_chain}    chain prerouting {{
         type nat hook prerouting priority dstnat - 1;
         iifname "{LINK}" meta l4proto . th dport @reserved_ports dnat to ip daddr map @outbound
         iifname "{LINK}" icmp type echo-request icmp code 0 dnat to ip daddr map @outbound
-        iifname "{TUN}" ip daddr {address} ip saddr @peers meta l4proto . th dport @services dnat to {TRANSIT}
+        {tunnel_in} ip daddr {uplink} ip saddr @peers meta l4proto . th dport @services dnat to {TRANSIT}
     }}
     chain postrouting {{
         type nat hook postrouting priority srcnat - 1;
-        iifname "{TUN}" oifname "{LINK}" ip daddr {TRANSIT} snat to ip saddr map @inbound
-        iifname "{LINK}" ip saddr {TRANSIT} oifname "{TUN}" snat to {address}
-        iifname "{LINK}" ip saddr {TRANSIT} oifname != "{TUN}" masquerade
+        {tunnel_in} oifname "{LINK}" ip daddr {TRANSIT} snat to ip saddr map @inbound
+        {outgoing}
     }}
 }}
 """ + peer_elements(peers)
 
 
+def activation_id(identity=""):
+    # Network resources vanish across boots. State under /var/lib survives.
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip() + ":" + str(identity)
+
+
+def claim_namespace(name):
+    mount = Path("/run/netns") / name
+    (NET_ROOT / f"active-{name}").write_text(activation_id(mount.stat().st_ino))
+
+
+def create_namespace(name):
+    net_run("ip", "netns", "add", name)
+    try:
+        claim_namespace(name)
+    except OSError:
+        net_run("ip", "netns", "del", name)
+        raise
+
+
+def remove_namespace(name):
+    owner = NET_ROOT / f"active-{name}"
+    mount = Path("/run/netns") / name
+    if owner.exists():
+        if mount.exists():
+            if activation_id(mount.stat().st_ino) != owner.read_text():
+                raise RuntimeError(f"命名空间 {name} 已被替换，拒绝清理")
+            net_run("ip", "netns", "del", name)
+        owner.unlink()
+
+
+def create_uplink(peer, target):
+    net_run("ip", "link", "add", LINK, "type", "veth", "peer", "name", peer, "netns", target)
+    try:
+        index = json.loads(net_run("ip", "-j", "link", "show", "dev", LINK))[0]["ifindex"]
+        (NET_ROOT / "active-link").write_text(activation_id(index))
+    except (OSError, RuntimeError):
+        net_run("ip", "link", "del", LINK)
+        raise
+
+
+def gateway_create():
+    create_namespace(NET_GATE)
+    outer = ("ip", "netns", "exec", NET_GATE)
+    net_run(*outer, "sysctl", "-q", "-w", "net.ipv4.ip_forward=1")
+    if Path("/proc/sys/net/ipv6/conf").is_dir():
+        net_run(*outer, "sysctl", "-q", "-w", "net.ipv6.conf.all.disable_ipv6=1")
+    net_run(*outer, "ip", "link", "set", "lo", "up")
+
+
+def gateway_activate(cfg):
+    # The private veth stays down until both namespaces enforce their rules.
+    inner = ("ip", "-n", NET_GATE)
+    net_run(*inner, "address", "replace", GATEWAY + "/30", "dev", LINK)
+    address = str(ipaddress.IPv4Address(cfg["nodeIP"]))
+    create_uplink(WAN, NET_GATE)
+    net_run("ip", "address", "add", HOST_IP + "/30", "dev", LINK)
+    if Path("/proc/sys/net/ipv6/conf").is_dir():
+        net_run("sysctl", "-q", "-w", f"net.ipv6.conf.{LINK}.disable_ipv6=1")
+    net_run(*inner, "address", "add", WAN_IP + "/30", "dev", WAN)
+    net_run(*inner, "link", "set", WAN, "mtu", "1280", "up")
+    net_run(*inner, "route", "add", "default", "via", HOST_IP, "dev", WAN)
+    # Both ends stay isolated until the gateway, the host guard and Docker's
+    # scoped hooks are installed. No user traffic can cross a partial setup.
+    net_run("ip", "netns", "exec", NET_GATE, "nft", "-f", "-", script=network_rules(cfg, bridge_networks()))
+    host_activate(host_rules(cfg))
+    net_run("ip", "link", "set", LINK, "mtu", "1280", "up")
+    net_run(*inner, "link", "set", LINK, "mtu", "1280", "up")
+    net_run(*inner, "route", "replace", address + "/32", "dev", LINK)
+
+
 def network_activate(cfg):
-    rules = network_rules(cfg, bridge_networks())
-    net_run("ip", "netns", "exec", NS, "nft", "-f", "-", script=worker_rules(str(ipaddress.IPv4Address(cfg["nodeIP"]))))
+    address = str(ipaddress.IPv4Address(cfg["nodeIP"]))
+    net_run("ip", "netns", "exec", NS, "nft", "-f", "-", script=worker_rules(address))
+    if workstation(cfg):
+        gateway_activate(cfg)
+    else:
+        host_activate(network_rules(cfg, bridge_networks()))
+        net_run("ip", "link", "set", LINK, "mtu", "1280", "up")
+
+
+def host_activate(rules):
     net_run("nft", "-f", "-", script=rules)
     try:
-        (NET_ROOT / "active-nft").touch()
+        (NET_ROOT / "active-nft").write_text(activation_id())
     except OSError:
         net_run("nft", "delete", "table", "ip", TABLE)
         raise
@@ -311,23 +462,51 @@ def update_membership(req):
     cfg = json.loads(path.read_text())
     current = peer_addresses(cfg)
     peers = peer_addresses(req)
+    gateway = workstation(cfg)
     if req["nodeIP"] != cfg["nodeIP"] or {p for p in current if p[0] != p[1]} != {p for p in peers if p[0] != p[1]}:
         raise RuntimeError("更新对端仅允许变更已登记的外部工作节点")
     cfg["peers"] = [{"internalIP": local, "tailnetIP": remote} for local, remote in peers]
     staged = path.with_suffix(".tmp")
     try:
         staged.write_text(json.dumps(cfg))
-        active = (NET_ROOT / "active-nft").exists()
+        owner = NET_ROOT / "active-nft"
+        active = owner.exists() and owner.read_text() == activation_id()
         if active:
-            net_run("nft", "-f", "-", script=peer_elements(peers))
+            apply_membership(gateway, peers, current)
         try:
             staged.replace(path)
         except OSError:
             if active:
-                net_run("nft", "-f", "-", script=peer_elements(current))
+                apply_membership(gateway, current, peers)
             raise
     finally:
         staged.unlink(missing_ok=True)
+
+
+def host_elements(peers):
+    members = ", ".join(remote for _, remote in peers)
+    return f"flush set ip {TABLE} peers\nadd element ip {TABLE} peers {{ {members} }}\n"
+
+
+def apply_membership(gateway, peers, current):
+    if not gateway:
+        net_run("nft", "-f", "-", script=peer_elements(peers))
+        return
+    # A packet must pass both namespaces. Narrow the host first and only grant
+    # new identities after the gateway has committed its complete policy.
+    retained = sorted(set(current).intersection(peers))
+    net_run("nft", "-f", "-", script=host_elements(retained))
+    outer = ("ip", "netns", "exec", NET_GATE, "nft", "-f", "-")
+    try:
+        net_run(*outer, script=peer_elements(peers))
+        try:
+            net_run("nft", "-f", "-", script=host_elements(peers))
+        except RuntimeError:
+            net_run(*outer, script=peer_elements(current))
+            raise
+    except RuntimeError:
+        net_run("nft", "-f", "-", script=host_elements(current))
+        raise
 
 
 def network_main(up):
@@ -338,30 +517,39 @@ def network_main(up):
 
 def configure_network(up):
     if not up:
-        if (Path("/sys/class/net") / LINK).exists():
-            net_run("ip", "link", "set", LINK, "down")
+        link = NET_ROOT / "active-link"
+        if link.exists():
+            devices = json.loads(net_run("ip", "-j", "link", "show"))
+            current = next((dev["ifindex"] for dev in devices if dev["ifname"] == LINK), None)
+            if current is not None:
+                if activation_id(current) != link.read_text():
+                    raise RuntimeError(f"专用网络接口 {LINK} 已被替换，拒绝清理")
+                net_run("ip", "link", "del", LINK)
+            link.unlink()
         owner = NET_ROOT / "active-nft"
-        if owner.exists():
+        if owner.exists() and owner.read_text() == activation_id():
             for hook in HOOKS:
                 if subprocess.run(["iptables", "-w", "5", "-C", *hook], capture_output=True).returncode == 0:
                     net_run("iptables", "-w", "5", "-D", *hook)
             if table_exists():
                 net_run("nft", "delete", "table", "ip", TABLE)
             owner.unlink()
-        if (Path("/sys/class/net") / LINK).exists():
-            net_run("ip", "link", "del", LINK)
-        if (Path("/run/netns") / NS).exists():
-            net_run("ip", "netns", "del", NS)
+        remove_namespace(NET_GATE)
+        remove_namespace(NS)
         return
     cfg = json.loads((NET_ROOT / "network.json").read_text())
     address = str(ipaddress.IPv4Address(cfg["nodeIP"]))
-    net_run("ip", "netns", "add", NS)
-    net_run("ip", "link", "add", LINK, "type", "veth", "peer", "name", PEER, "netns", NS)
-    net_run("ip", "address", "add", GATEWAY + "/30", "dev", LINK)
-    net_run("sysctl", "-q", "-w", f"net.ipv4.conf.{LINK}.accept_local=1")
-    # This isolated link carries only IPv4. Do not expose link-local IPv6 to the host.
-    if Path("/proc/sys/net/ipv6/conf").is_dir():
-        net_run("sysctl", "-q", "-w", f"net.ipv6.conf.{LINK}.disable_ipv6=1")
+    create_namespace(NS)
+    if workstation(cfg):
+        gateway_create()
+        net_run("ip", "-n", NET_GATE, "link", "add", LINK, "type", "veth", "peer", "name", PEER, "netns", NS)
+    else:
+        create_uplink(PEER, NS)
+        net_run("ip", "address", "add", GATEWAY + "/30", "dev", LINK)
+        net_run("sysctl", "-q", "-w", f"net.ipv4.conf.{LINK}.accept_local=1")
+        # This isolated link carries only IPv4. Do not expose link-local IPv6 to the host.
+        if Path("/proc/sys/net/ipv6/conf").is_dir():
+            net_run("sysctl", "-q", "-w", f"net.ipv6.conf.{LINK}.disable_ipv6=1")
     inner = ("ip", "netns", "exec", NS)
     net_run(*inner, "ip", "link", "set", "lo", "up")
     net_run(*inner, "ip", "link", "set", PEER, "mtu", "1280", "up")
@@ -370,7 +558,6 @@ def configure_network(up):
     net_run(*inner, "ip", "route", "add", "default", "via", GATEWAY, "src", address)
     net_run(*inner, "sysctl", "-q", "-w", "net.ipv4.ip_forward=1")
     network_activate(cfg)
-    net_run("ip", "link", "set", LINK, "mtu", "1280", "up")
 
 
 if __name__ == "__main__" and sys.argv[1:] in (["up"], ["down"]):

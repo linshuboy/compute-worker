@@ -20,7 +20,7 @@ class PeerTest(unittest.TestCase):
             handle = patch.object(module, name, root)
             handle.start()
             self.addCleanup(handle.stop)
-        self.state = dict(nodeIP="100.64.0.4", nodeId="device", nodeName="worker")
+        self.state = dict(purpose="workstation", nodeIP="100.64.0.4", nodeId="device", nodeName="worker")
         self.local = json.dumps({"Self": {"ID": "device", "TailscaleIPs": ["100.64.0.4"]}})
         self.base = dict(internalIP="192.0.2.5", tailnetIP="100.64.0.5")
         worker.save(self.state)
@@ -28,7 +28,7 @@ class PeerTest(unittest.TestCase):
             worker.prepare_peer_events()
         self.events = root / "peer-events"
         self.path = root / "network.json"
-        self.path.write_text(json.dumps(dict(nodeIP="100.64.0.4", peers=[self.base])))
+        self.path.write_text(json.dumps(dict(purpose="workstation", nodeIP="100.64.0.4", peers=[self.base])))
 
     def test_only_authoritative_members_are_persisted_and_acknowledged(self):
         self.assertEqual((self.events / "request").stat().st_mode & 0o777, 0o620)

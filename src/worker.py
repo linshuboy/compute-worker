@@ -170,6 +170,8 @@ def preview(req):
         "启用专用网络、挂载命名空间和 elasticworker.slice，localhost:7445 转发到 Kubernetes API",
         f"Pod 总配额 CPU {str(req['cpu']) + ' 核' if req['cpu'] else '不限'}、内存 {str(req['memoryMiB']) + ' MiB' if req['memoryMiB'] else '不限'}，最多 32 个 Pod，保留宿主 swap",
     ]
+    if network.workstation(req):
+        changes.append("在 Worker 与宿主之间增加独立网关网络命名空间 compute-gateway 和第二对虚拟网卡")
     for key, old in kernel_changes(req["purpose"]).items():
         changes.append(f"kubelet 调整宿主 {key.replace('/', '.')} {old} → {TUNABLES[key]}")
     return dict(info, changes=changes, conflicts=conflicts)
