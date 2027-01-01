@@ -22,7 +22,7 @@ import network
 
 A, B, C, D = ("100.64.0." + str(i) for i in range(1, 5))
 CONTROL, PUBLIC = "100.64.0.5", "203.0.113.42"
-INTERNAL, LAN = "192.0.2.10", "192.168.20.2"
+INTERNAL, LAN, LAN2 = "192.0.2.10", "192.168.20.2", "192.168.20.3"
 VXLAN = 4790
 HOST = {A: "a", B: "b", C: "c", D: "d"}
 WORKER = {node: "worker-" + host for node, host in HOST.items()}
@@ -60,7 +60,7 @@ def topology():
     connect("control", network.TUN, CONTROL + "/10", "overlay")
     connect("lan", "eth0", LAN + "/24", "physical")
     # Simulated public and misrouted cluster destinations terminate on the LAN.
-    for addr in (PUBLIC, CONTROL, INTERNAL, B):
+    for addr in (PUBLIC, CONTROL, INTERNAL, B, LAN2):
         ip("lan", "addr", "add", addr + "/32", "dev", "lo")
     ip("lan", "route", "add", "default", "via", "192.168.20.11")
     for i, (node, host) in enumerate(HOST.items(), 1):
@@ -80,7 +80,7 @@ def configure(node, action, others=()):
     peers.extend(dict(internalIP=addr, tailnetIP=addr) for addr in others)
     purpose = "workstation" if node in STATIONS else "server"
     # Only A has a resolver outside the overlay, exercising both DNS paths.
-    req = dict(nodeIP=node, purpose=purpose, peers=peers, dns=[LAN] if node == A else [A], vxlanPort=VXLAN)
+    req = dict(nodeIP=node, purpose=purpose, peers=peers, clusterDNS="10.96.0.10", vxlanPort=VXLAN)
     run(HOST[node], "python3", "-B", "-c",
         "from tests.network_netns import apply_config; apply_config()", WORKER[node], action, json.dumps(req))
 
@@ -89,9 +89,17 @@ def apply_config():
     network.NS, action, raw = sys.argv[1:]
     network.NET_ROOT = Path("/tmp") / network.NS
     network.NET_GATE = network.NS + "-gw"
+    network.NET_DNS = network.NET_ROOT / "resolv.conf"
+    network.RESOLV_CONF = (network.NET_ROOT / "upstream",)
     if action == "up":
         network.NET_ROOT.mkdir(exist_ok=True)
-        (network.NET_ROOT / "network.json").write_text(raw)
+        network.network_install(json.loads(raw))
+        if network.NS == WORKER[A]:
+            network.RESOLV_CONF[0].write_text(f"nameserver {LAN}\n")
+    if action == "dns":
+        network.RESOLV_CONF[0].write_text(f"nameserver {json.loads(raw)['peers'][1]['internalIP']}\n")
+        network.refresh_dns()
+        return
     if action == "update":
         network.network_update_peers(json.loads(raw))
         return
@@ -140,7 +148,7 @@ class KernelNetwork(unittest.TestCase):
 
     def udp(self, src, dst, port, receiver, expected):
         with endpoint(receiver, socket.SOCK_DGRAM) as server, endpoint(src, socket.SOCK_DGRAM) as client:
-            server.bind(("", port))
+            server.bind((dst if port == 53 else "", port))
             if src == "lan":
                 client.bind((B, 0))
             client.sendto(b"probe", (dst, port))
@@ -229,6 +237,28 @@ class KernelNetwork(unittest.TestCase):
             for probe in (self.udp, self.tcp):
                 probe(ns, LAN, 53, "lan", "192.168.20.11" if node == A else None)
             self.tcp(ns, PUBLIC, 80, "lan", "192.168.20.11" if node == A else "192.168.20.13")
+
+        # Replace the two FORWARD jumps as Docker does after a daemon restart.
+        # Traffic outside Docker bridges returns to the original chain.
+        for chain in ("DOCKER-FORWARD", "DOCKER-USER"):
+            run("a", "iptables", "-N", chain)
+            run("a", "iptables", "-I", "FORWARD", "-j", chain)
+        run("a", "iptables", "-A", "DOCKER-USER", "-p", "tcp", "--dport", "8181", "-j", "DROP")
+        self.tcp(wa, PUBLIC, 8181, "lan", None)
+        self.tcp(wa, PUBLIC, 80, "lan", "192.168.20.11")
+        self.tcp(wa, INTERNAL, 6443, "control", A)
+        for chain in ("DOCKER-USER", "DOCKER-FORWARD"):
+            run("a", "iptables", "-D", "FORWARD", "-j", chain)
+            if chain == "DOCKER-USER":
+                run("a", "iptables", "-D", chain, "-p", "tcp", "--dport", "8181", "-j", "DROP")
+            run("a", "iptables", "-X", chain)
+        # Refresh only the gateway DNS allowlist and the private resolver.
+        for server, old in ((LAN2, LAN), (LAN, LAN2)):
+            configure(A, "dns", [server])
+            self.assertEqual((Path("/tmp") / wa / "resolv.conf").read_text(), f"nameserver {server}\n")
+            for probe in (self.udp, self.tcp):
+                probe(wa, server, 53, "lan", "192.168.20.11")
+                probe(wa, old, 53, "lan", None)
 
         # A simulated Docker published port redirects a permitted public
         # destination to a forbidden LAN server in the host namespace.

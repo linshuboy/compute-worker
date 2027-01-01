@@ -1,6 +1,7 @@
 #!/usr/bin/python3 -IB
 """Native Linux compute worker. Read one JSON request from stdin."""
 import base64
+import errno
 import fcntl
 import hashlib
 import ipaddress
@@ -19,6 +20,7 @@ import time
 # Isolated Python excludes the script directory, including when run by systemd.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import network
+import devices
 
 PACKAGE = Path("/usr/lib/compute-worker")
 ROOT = Path("/var/lib/cluster-elastic")
@@ -35,7 +37,7 @@ SOCKET = "cluster-elastic-api.socket"
 API = "cluster-elastic-api.service"
 KUBELET = "cluster-elastic-kubelet.service"
 SLICE = "elasticworker.slice"
-DNS = "/etc/netns/compute-worker/resolv.conf"
+DNS = network.NET_DNS
 # kubelet v1.36.8 setupKernelTunables, pkg/kubelet/cm/container_manager_linux.go.
 TUNABLES = {
     "vm/overcommit_memory": "1", "vm/panic_on_oom": "0",
@@ -160,8 +162,12 @@ def preview(req):
                  Path("/var/lib/cilium"), Path("/var/lib/juicefs"), Path("/run/juicefs-csi")]:
         if path.is_symlink() or path.exists() and (not path.is_dir() or any(path.iterdir()) or path == RUN):
             conflicts.append(f"已有路径 {path}")
-    for unit in [NETWORK, PEER_PATH, PEER_UNIT, SLICE, MOUNTS, KUBELET, RUNTIME, API, SOCKET, "kubelet.service"]:
-        if (run("systemctl", "show", "-p", "FragmentPath", "--value", unit)
+    for target in BINDINGS.values():
+        path = Path(target)
+        if path.resolve() != path or path.exists() and not path.is_dir():
+            conflicts.append(f"挂载路径不是普通目录 {path}")
+    for unit in [*units(req), "kubelet.service"]:
+        if ((SYSTEM / unit).is_symlink() or run("systemctl", "show", "-p", "FragmentPath", "--value", unit)
                 or run("systemctl", "show", "-p", "ActiveState", "--value", unit) != "inactive"):
             conflicts.append(f"已有 systemd 单元 {unit}")
     conflicts.extend(network.network_preview(req))
@@ -172,6 +178,7 @@ def preview(req):
     ]
     if network.workstation(req):
         changes.append("在 Worker 与宿主之间增加独立网关网络命名空间 compute-gateway 和第二对虚拟网卡")
+    changes.append(f"在专用挂载命名空间内将 /var/jfsCache 绑定到 {ROOT}/jfs-cache，保留宿主原有缓存")
     for key, old in kernel_changes(req["purpose"]).items():
         changes.append(f"kubelet 调整宿主 {key.replace('/', '.')} {old} → {TUNABLES[key]}")
     return dict(info, changes=changes, conflicts=conflicts)
@@ -225,10 +232,57 @@ BINDINGS = {
     "kubelet": "/var/lib/kubelet", "cni": "/opt/cni/bin", "cni-conf": "/etc/cni/net.d",
     "cni-state": "/var/lib/cni", "pods": "/var/log/pods", "logs": "/var/log/containers",
     "cilium": "/var/lib/cilium", "cilium-run": "/run/cilium", "juicefs": "/var/lib/juicefs", "fuse": "/run/juicefs-csi",
+    "jfs-cache": "/var/jfsCache",
 }
 
 
+def prepare_targets():
+    # Called by the mount unit on every boot, including after /run is recreated.
+    state = json.loads((ROOT / "state.json").read_text())
+    for target in [RUN, *BINDINGS.values()]:
+        path = Path(target)
+        if path.resolve() != path:
+            raise RuntimeError(f"挂载路径包含符号链接 {path}")
+        missing = []
+        while not path.exists():
+            missing.append(path)
+            path = path.parent
+        for parent in reversed(missing):
+            parent.mkdir()
+            # The administrative process uses umask 077. Only change new placeholders.
+            parent.chmod(0o700 if parent == RUN else 0o755)
+            state["dirs"][str(parent)] = directory_id(parent)
+            save(state)
+        if target == RUN and state["dirs"].get(str(RUN)) != directory_id(RUN):
+            raise RuntimeError(f"专用运行目录已被占用 {RUN}")
+
+
+def directory_id(path):
+    stat = path.lstat()
+    return [stat.st_dev, stat.st_ino]
+
+
+def mountpoints():
+    return [line.split()[4] for line in Path("/proc/self/mountinfo").read_text().splitlines()]
+
+
+def unmount():
+    # ExecStopPost also runs after a failed oneshot, including partial namespace setup.
+    if not RUN.exists():
+        return
+    state = json.loads((ROOT / "state.json").read_text())
+    if state["dirs"].get(str(RUN)) != directory_id(RUN):
+        raise RuntimeError(f"专用运行目录已被替换 {RUN}")
+    mounted = mountpoints()
+    for path in (RUN / "mnt", RUN):
+        if str(path) in mounted:
+            run("umount", path)
+
+
 def prepare_mounts():
+    state = json.loads((ROOT / "state.json").read_text())
+    if state["purpose"] == "workstation":
+        devices.isolate(state["gpu"])
     for relative, path in BINDINGS.items():
         run("mount", "--bind", ROOT / relative, path)
     run("mount", "--make-rshared", "/var/lib/kubelet")
@@ -323,6 +377,7 @@ RestartSec=5
         labels += ",compute.cluster.io/gpu=true"
     return {
         **peer_units(),
+        **network.network_units(),
         SLICE: f"""[Unit]
 Description=Elastic Kubernetes pods
 [Slice]
@@ -335,14 +390,12 @@ After={SLICE}
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/bin/mkdir -p -m 0700 {RUN}
-ExecStart=/usr/bin/mkdir -p /run/juicefs-csi /run/cilium
+ExecStart=/usr/bin/python3 -I -B {PACKAGE}/worker.py targets
 ExecStart=/usr/bin/mount --bind {RUN} {RUN}
 ExecStart=/usr/bin/mount --make-private {RUN}
 ExecStart=/usr/bin/touch {RUN}/mnt
 ExecStart=/usr/bin/unshare --mount={RUN}/mnt --propagation slave /usr/bin/python3 -I -B {PACKAGE}/worker.py mounts
-ExecStop=/usr/bin/umount {RUN}/mnt
-ExecStop=/usr/bin/umount {RUN}
+ExecStopPost=/usr/bin/python3 -I -B {PACKAGE}/worker.py unmount
 """,
         SOCKET: f"""[Unit]
 {net}
@@ -370,7 +423,8 @@ Requires={SOCKET} {RUNTIME}
 After={SOCKET} {RUNTIME}
 Requires={MOUNTS}
 After={MOUNTS}
-{common}ExecStart={mount_ns} {ROOT}/bin/kubelet --config={ROOT}/kubelet.json --kubeconfig={ROOT}/kubeconfig --bootstrap-kubeconfig={ROOT}/bootstrap --cert-dir={ROOT}/pki --node-ip={req['nodeIP']} --hostname-override={req['nodeName']} --node-labels={labels}
+{common}ExecStartPre=/usr/bin/touch {ROOT}/kubelet-started
+ExecStart={mount_ns} {ROOT}/bin/kubelet --config={ROOT}/kubelet.json --kubeconfig={ROOT}/kubeconfig --bootstrap-kubeconfig={ROOT}/bootstrap --cert-dir={ROOT}/pki --node-ip={req['nodeIP']} --hostname-override={req['nodeName']} --node-labels={labels}
 [Install]
 WantedBy=multi-user.target
 """,
@@ -411,7 +465,8 @@ def install(req, info):
     ca = bootstrap(req)
     ROOT.mkdir(mode=0o700)
     state = {"clusterID": req["clusterID"], "nodeId": req["nodeId"], "nodeName": req["nodeName"], "nodeIP": req["nodeIP"],
-             "purpose": req["purpose"], "units": [], "dirs": [], "kernel": {}, "network": False, "runtime": False}
+             "purpose": req["purpose"], "gpu": req["gpu"], "units": {}, "dirs": {}, "kernel": {},
+             "network": False, "starting": False}
     save(state)
     try:
         prepare_peer_events()
@@ -422,26 +477,20 @@ def install(req, info):
         write(ROOT / "bootstrap", req["bootstrapKubeconfig"])
         write(ROOT / "kubelet.json", json.dumps(kubelet_config(req, info)))
         write(ROOT / "runtime.toml", runtime_config())
-        for target in BINDINGS.values():
-            path = Path(target)
-            missing = []
-            while not path.exists():
-                missing.append(path)
-                path = path.parent
-            for parent in reversed(missing):
-                parent.mkdir(mode=0o755)
-                state["dirs"].append(str(parent))
-                save(state)
         for name, config in units(req).items():
-            write(SYSTEM / name, config, 0o644)
-            state["units"].append(name)
-            save(state)
+            with tempfile.NamedTemporaryFile(dir=SYSTEM) as unit:
+                unit.write(config.encode())
+                unit.flush()
+                os.fchmod(unit.fileno(), 0o644)
+                state["units"][name] = [os.fstat(unit.fileno()).st_ino, hashlib.sha256(config.encode()).hexdigest()]
+                save(state)
+                os.link(unit.name, SYSTEM / name)
         state["network"] = True
         save(state)
         network.network_install(req)
         run("systemctl", "daemon-reload")
         state["kernel"] = kernel_changes(req["purpose"])
-        state["runtime"] = True
+        state["starting"] = True
         save(state)
         run("systemctl", "enable", "--now", KUBELET, PEER_PATH)
         wait_certificate()
@@ -473,12 +522,21 @@ def installed_worker(req):
 
 def remove(req):
     state = installed_worker(req)
-    installed = state["units"]
-    if PEER_PATH in installed:
-        run("systemctl", "disable", "--now", PEER_PATH)
-    if KUBELET in installed:
-        run("systemctl", "disable", "--now", KUBELET)
-    if state["runtime"]:
+    installed = []
+    for name, (inode, digest) in state["units"].items():
+        path = SYSTEM / name
+        if path.is_symlink() or path.exists() and (path.stat().st_ino != inode or
+                                                   hashlib.sha256(path.read_bytes()).hexdigest() != digest):
+            raise RuntimeError(f"已登记的 systemd 单元 {name} 被修改，拒绝接管")
+        if path.exists():
+            installed.append(name)
+    if state["starting"]:
+        for name in (PEER_PATH, KUBELET):
+            if name in installed:
+                run("systemctl", "disable", "--now", name)
+    # ExecStartPre records the first possible admission, even if installation
+    # was interrupted. A failed dependency cannot have launched a kubelet.
+    if state["starting"] and ((ROOT / "kubelet-started").exists() or has_workloads()):
         if not (RUN / "containerd.sock").exists():
             raise RuntimeError("专用容器运行时不可用，拒绝删除运行目录")
         # Management has drained the node. Stop remaining DaemonSets via this worker's CRI.
@@ -500,36 +558,66 @@ def remove(req):
             run(*cri, "rmp", sandbox)
         if run(ROOT / "bin/ctr", "--address", CRI, "--namespace", "k8s.io", "tasks", "list", "--quiet"):
             raise RuntimeError("仍有运行中的容器，拒绝删除运行目录")
-        state["runtime"] = False
+    if state["starting"]:
+        if installed:
+            run("systemctl", "stop", *installed)
+        # A start job may have created and registered targets while stop was queued.
+        state = installed_worker(req)
+        state["starting"] = False
         save(state)
-    if installed:
-        run("systemctl", "stop", *installed)
     if state["network"]:
         network.network_remove(req)
         state["network"] = False
         save(state)
-    if state["purpose"] == "server":
+    if state["purpose"] == "server" and (ROOT / "kubelet-started").exists():
         for key, old in state["kernel"].items():
             path = Path("/proc/sys") / key
             if path.read_text().strip() == TUNABLES[key]:
                 path.write_text(old)
     for name in installed:
         (SYSTEM / name).unlink(missing_ok=True)
-    if installed:
+    if state["units"]:
         run("systemctl", "daemon-reload")
-        state["units"] = []
+        state["units"] = {}
         save(state)
     for name in reversed(state["dirs"]):
         path = Path(name)
-        if path.is_dir() and not any(path.iterdir()):
-            path.rmdir()
-    for path in [RUN, ROOT]:
-        if path.exists():
-            if any(line.split()[4] == str(path) or line.split()[4].startswith(str(path) + "/")
-                   for line in Path("/proc/self/mountinfo").read_text().splitlines()):
-                raise RuntimeError(f"{path} 仍有挂载，拒绝清理")
-            shutil.rmtree(path)
+        if path != RUN and path.resolve() == path and path.is_dir() and directory_id(path) == state["dirs"][name]:
+            try:
+                path.rmdir()
+            except OSError as error:
+                if error.errno != errno.ENOTEMPTY:
+                    raise
+    if str(RUN) in state["dirs"] and RUN.exists():
+        unmount()
+        erase_private(RUN)
+    erase_private(ROOT)
     return {"changes": ["已移除独立 Linux worker"], "conflicts": []}
+
+
+def has_workloads():
+    for path in (ROOT / "kubelet/pods", ROOT / "runtime/io.containerd.grpc.v1.cri/sandboxes",
+                 RUN / "state/io.containerd.runtime.v2.task/k8s.io"):
+        if path.is_dir() and any(path.iterdir()):
+            return True
+    return False
+
+
+def erase_private(path):
+    if any(mount == str(path) or mount.startswith(str(path) + "/") for mount in mountpoints()):
+        raise RuntimeError(f"{path} 仍有挂载，拒绝清理")
+    if path == ROOT:
+        # Retain the enrollment and the package guard if a deletion is interrupted.
+        for item in path.iterdir():
+            if item.name != "state.json":
+                if item.is_dir() and not item.is_symlink():
+                    shutil.rmtree(item)
+                else:
+                    item.unlink()
+        (path / "state.json").unlink()
+        path.rmdir()
+    else:
+        shutil.rmtree(path)
 
 
 def worker(req):
@@ -587,6 +675,10 @@ def main():
             refresh_peers()
         elif sys.argv[1:] == ["mounts"]:
             prepare_mounts()
+        elif sys.argv[1:] == ["targets"]:
+            prepare_targets()
+        elif sys.argv[1:] == ["unmount"]:
+            unmount()
         else:
             lock = os.open("/run", os.O_RDONLY | os.O_DIRECTORY)
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -1,6 +1,7 @@
 """Offline worker contracts. No systemd, host configuration or network mutations."""
 import base64
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -160,7 +161,8 @@ class WorkerTest(unittest.TestCase):
     def test_remove_rejects_other_node_and_protects_running_tasks(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(worker, "ROOT", Path(directory)), patch.object(worker, "RUN", Path(directory)), patch.object(worker, "run") as run:
             req = request()
-            worker.save(dict(clusterID=req["clusterID"], nodeId=req["nodeId"], nodeIP=req["nodeIP"], nodeName=req["nodeName"], units=[worker.RUNTIME], runtime=True))
+            worker.save(dict(req, units={}, starting=True))
+            (worker.ROOT / "kubelet-started").touch()
             with self.assertRaisesRegex(RuntimeError, "身份"):
                 worker.remove(dict(req, nodeName="another"))
             run.assert_not_called()
@@ -236,7 +238,8 @@ class WorkerTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.object(worker, "ROOT", Path(directory)), \
                 patch.object(worker, "RUN", Path(directory)), patch.object(worker, "run") as run:
             req = request()
-            worker.save(dict(req, units=[worker.RUNTIME], runtime=True))
+            worker.save(dict(req, units={}, starting=True))
+            (worker.ROOT / "kubelet-started").touch()
             with self.assertRaisesRegex(RuntimeError, "运行时不可用"):
                 worker.remove(req)
             run.assert_not_called()
@@ -253,7 +256,9 @@ class WorkerTest(unittest.TestCase):
             worker.RUN.mkdir()
             (worker.RUN / "containerd.sock").touch()
             req = request()
-            worker.save(dict(req, units=[], runtime=True, network=False, dirs=[], purpose="workstation"))
+            worker.save(dict(req, units={}, starting=True, network=False,
+                             dirs={str(worker.RUN): worker.directory_id(worker.RUN)}, purpose="workstation"))
+            (worker.ROOT / "kubelet-started").touch()
             run.side_effect = ["agent\npod", sandbox_status("NODE"), sandbox_status("POD"), "", "", "", "", ""]
             del req["purpose"]
             worker.remove(req)
@@ -264,11 +269,158 @@ class WorkerTest(unittest.TestCase):
             self.assertTrue(Path(worker.__file__).is_file())
 
     def test_mounts_are_private_and_use_pod_paths(self):
-        with patch.object(worker, "run") as run:
+        with tempfile.TemporaryDirectory() as directory, patch.object(worker, "run") as run, \
+                patch.object(worker.devices, "isolate") as isolate, patch.object(worker, "ROOT", Path(directory)):
+            worker.save(dict(request(), purpose="workstation"))
             worker.prepare_mounts()
+            isolate.assert_called_once_with(True)
             self.assertIn(("mount", "--make-rshared", "/var/lib/kubelet"), [call.args for call in run.call_args_list])
             self.assertIn(("mount", "-t", "bpf", "bpf", "/sys/fs/bpf"), [call.args for call in run.call_args_list])
             self.assertIn(("mount", "--bind", worker.DNS, "/etc/resolv.conf"), [call.args for call in run.call_args_list])
+            self.assertIn(("mount", "--bind", worker.ROOT / "jfs-cache", "/var/jfsCache"),
+                          [call.args for call in run.call_args_list])
+            worker.save(request())
+            worker.prepare_mounts()
+            isolate.assert_called_once_with(True)
+
+
+class LifecycleTest(unittest.TestCase):
+    def setUp(self):
+        sandbox = tempfile.TemporaryDirectory()
+        self.addCleanup(sandbox.cleanup)
+        base = Path(sandbox.name)
+        self.cache = base / "var/jfsCache"
+        self.cache.mkdir(parents=True)
+        self.cache.chmod(0o710)
+        (self.cache / "existing").write_text("keep")
+        self.target = base / "etc/cni/net.d"
+        for key, value in dict(ROOT=base / "worker", RUN=base / "run", SYSTEM=base / "system",
+                               PACKAGE=Path(worker.__file__).parent,
+                               BINDINGS={"jfs-cache": str(self.cache), "cni-conf": str(self.target)}).items():
+            setting = patch.object(worker, key, value)
+            setting.start()
+            self.addCleanup(setting.stop)
+        worker.SYSTEM.mkdir()
+        for module, name in [(worker, "run"), (worker, "stage"), (worker, "prepare_peer_events"),
+                             (worker, "bootstrap"), (worker.network, "network_install"),
+                             (worker.network, "network_remove")]:
+            setting = patch.object(module, name, return_value="")
+            setting.start()
+            self.addCleanup(setting.stop)
+        self.req = dict(request(), purpose="workstation", bootstrapKubeconfig="temporary")
+        self.info = {"conflicts": [], "cpu": 12, "memoryMiB": 24000}
+
+    def test_failed_start_preserves_cache_and_cleans_unit_files(self):
+        def fail(*cmd):
+            if cmd[:2] == ("systemctl", "enable"):
+                old = os.umask(0o077)
+                try:
+                    worker.prepare_targets()
+                finally:
+                    os.umask(old)
+                for path in [self.target, self.target.parent]:
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o755)
+                self.assertEqual(worker.RUN.stat().st_mode & 0o777, 0o700)
+                self.assertEqual(self.cache.stat().st_mode & 0o777, 0o710)
+                raise RuntimeError("startup failed")
+            self.assertEqual(cmd[0], "systemctl")
+        worker.run.side_effect = fail
+        with self.assertRaisesRegex(RuntimeError, "startup failed"):
+            worker.install(self.req, self.info)
+        worker.network.network_remove.assert_called_once()
+        self.assertFalse(worker.ROOT.exists())
+        self.assertFalse(worker.RUN.exists())
+        self.assertFalse(self.target.parent.exists())
+        self.assertEqual((self.cache / "existing").read_text(), "keep")
+        self.assertEqual(list(worker.SYSTEM.iterdir()), [])
+
+    def test_interrupted_install_can_retry_after_unit_ownership_conflict(self):
+        def interrupt(*cmd):
+            if cmd[:2] == ("systemctl", "enable"):
+                worker.prepare_targets()
+                raise KeyboardInterrupt()
+        worker.run.side_effect = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            worker.install(self.req, self.info)
+        worker.run.reset_mock(side_effect=True)
+        unit = worker.SYSTEM / worker.RUNTIME
+        original = unit.read_text()
+        unit.write_text("user edits")
+        with self.assertRaisesRegex(RuntimeError, "被修改"):
+            worker.remove(self.req)
+        worker.run.assert_not_called()
+        self.assertEqual(unit.read_text(), "user edits")
+        unit.write_text(original)
+        (self.target / "user").touch()
+        worker.remove(self.req)
+        self.assertTrue((self.target / "user").exists())
+        self.assertFalse(worker.ROOT.exists())
+        self.assertFalse(worker.RUN.exists())
+
+    def test_task_or_kubelet_data_blocks_offline_cleanup_without_marker(self):
+        worker.ROOT.mkdir()
+        worker.save(dict(self.req, units={}, starting=True))
+        for directory in [worker.ROOT / "kubelet/pods", worker.RUN / "state/io.containerd.runtime.v2.task/k8s.io"]:
+            directory.mkdir(parents=True)
+            (directory / "owned").mkdir()
+            with self.assertRaisesRegex(RuntimeError, "运行时不可用"):
+                worker.remove(self.req)
+            (directory / "owned").rmdir()
+
+    def test_retry_after_runtime_stop_does_not_require_a_dead_socket(self):
+        worker.ROOT.mkdir()
+        worker.save(dict(self.req, dirs={}, units={}, starting=True, network=True))
+        worker.prepare_targets()
+        (worker.ROOT / "kubelet-started").touch()
+        (worker.RUN / "containerd.sock").touch()
+        worker.network.network_remove.side_effect = RuntimeError("network cleanup interrupted")
+        with self.assertRaisesRegex(RuntimeError, "network cleanup interrupted"):
+            worker.remove(self.req)
+        (worker.RUN / "containerd.sock").unlink()
+        worker.network.network_remove.reset_mock(side_effect=True)
+        worker.run.reset_mock()
+        worker.remove(self.req)
+        worker.run.assert_not_called()
+        worker.network.network_remove.assert_called_once()
+        self.assertFalse(worker.ROOT.exists())
+
+    def test_partial_namespace_creation_cleans_only_completed_mounts(self):
+        worker.ROOT.mkdir()
+        worker.save(dict(self.req, dirs={}))
+        worker.prepare_targets()
+        with patch.object(worker, "mountpoints", return_value=[str(worker.RUN)]):
+            worker.unmount()
+        worker.run.assert_called_once_with("umount", worker.RUN)
+
+    def test_replaced_runtime_and_nested_mount_block_deletion(self):
+        worker.ROOT.mkdir()
+        worker.save(dict(self.req, dirs={}, units={}, starting=False, network=False))
+        worker.prepare_targets()
+        worker.RUN.rename(worker.RUN.with_name("previous"))
+        worker.RUN.mkdir()
+        (worker.RUN / "foreign").touch()
+        with self.assertRaisesRegex(RuntimeError, "被替换"):
+            worker.remove(self.req)
+        self.assertTrue((worker.RUN / "foreign").is_file())
+        worker.RUN.rename(worker.RUN.with_name("other"))
+        worker.RUN.with_name("previous").rename(worker.RUN)
+        with patch.object(worker, "mountpoints", return_value=[str(worker.ROOT / "nested")]):
+            with self.assertRaisesRegex(RuntimeError, "仍有挂载"):
+                worker.remove(self.req)
+        self.assertTrue((worker.ROOT / "state.json").is_file())
+        worker.remove(self.req)
+        self.assertFalse(worker.ROOT.exists())
+
+    def test_enrollment_marker_survives_an_interrupted_image_cleanup(self):
+        worker.ROOT.mkdir()
+        worker.save(dict(self.req, dirs={}, units={}, starting=False, network=False))
+        (worker.ROOT / "runtime").mkdir()
+        with patch.object(worker.shutil, "rmtree", side_effect=OSError("busy")):
+            with self.assertRaisesRegex(OSError, "busy"):
+                worker.remove(self.req)
+        self.assertTrue((worker.ROOT / "state.json").is_file())
+        worker.remove(self.req)
+        self.assertFalse(worker.ROOT.exists())
 
 
 if __name__ == "__main__":

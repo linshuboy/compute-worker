@@ -19,11 +19,16 @@ PORTS = (4789, 4790)
 
 
 def request():
-    return dict(purpose="server", nodeIP=WORKER, vxlanPort=PORTS[0], controlPlaneIP=CONTROL, controlPlanePort=6443,
+    return dict(purpose="server", nodeIP=WORKER, clusterDNS="10.96.0.10", vxlanPort=PORTS[0], controlPlaneIP=CONTROL, controlPlanePort=6443,
                 peers=[dict(internalIP=CONTROL, tailnetIP=REMOTE), dict(internalIP=SECOND, tailnetIP=SECOND)])
 
 
 class NetworkTest(unittest.TestCase):
+    def setUp(self):
+        handle = patch.object(network, "table_handle", return_value=None)
+        self.handle = handle.start()
+        self.addCleanup(handle.stop)
+
     def test_vxlan_port_must_be_a_nonzero_integer(self):
         for port in (None, False, True, -1, 0, 65536, "4789", 1.2):
             with self.subTest(port=port), self.assertRaisesRegex(RuntimeError, "VXLAN"):
@@ -35,8 +40,9 @@ class NetworkTest(unittest.TestCase):
         interfaces = [{"ifname": network.TUN, "addr_info": [{"local": WORKER, "prefixlen": 32}]}]
         for port in PORTS:
             with self.subTest(port=port), patch.object(network.shutil, "which", return_value="/mock"), \
-                    patch.object(Path, "exists", return_value=False), patch.object(Path, "read_text", return_value="1"), \
-                    patch.object(network, "net_run", return_value=json.dumps(interfaces)), \
+                    patch.object(Path, "exists", return_value=False), patch.object(Path, "is_symlink", return_value=False), \
+                    patch.object(Path, "read_text", return_value="1"), \
+                    patch.object(network, "net_run", side_effect=lambda *args: json.dumps(interfaces if args[-1] == "addr" else [])), \
                     patch.object(network, "tailnet_conflicts", return_value=[]), \
                     patch.object(network, "net_resolvers", return_value=[DNS]), patch.object(network.socket, "socket") as sock:
                 bind = sock.return_value.__enter__.return_value.bind
@@ -49,16 +55,15 @@ class NetworkTest(unittest.TestCase):
         for port in PORTS:
             with self.subTest(port=port), tempfile.TemporaryDirectory() as directory, \
                     patch.object(network, "NET_ROOT", Path(directory)), \
-                    patch.object(network, "NET_DNS", Path(directory) / "dns" / "resolv.conf"), \
-                    patch.object(network, "NET_UNIT", Path(directory) / "network.service"), \
                     patch.object(network, "net_resolvers", return_value=[DNS]), \
                     patch.object(network, "bridge_networks", return_value=[]), patch.object(network, "net_run"):
                 network.network_install(dict(request(), vxlanPort=port))
-                self.assertIn("/usr/lib/compute-worker/network.py up", network.NET_UNIT.read_text())
-                self.assertIn("/usr/lib/compute-worker/network.py down", network.NET_UNIT.read_text())
-                self.assertNotIn(directory, network.NET_UNIT.read_text())
+                self.assertIn("/usr/lib/compute-worker/network.py up", network.network_units()[network.NET_UNIT])
+                self.assertIn("/usr/lib/compute-worker/network.py down", network.network_units()[network.NET_UNIT])
+                self.assertNotIn(directory, network.network_units()[network.NET_UNIT])
                 cfg = json.loads((network.NET_ROOT / "network.json").read_text())
                 self.assertEqual(cfg["vxlanPort"], port)
+                cfg["dns"] = [DNS]
                 host = network.network_rules(cfg, ["172.19.0.0/16"])
                 self.assertIn(f"udp . {port}", host)
                 self.assertNotIn(f"udp . {next(p for p in PORTS if p != port)}", host)
@@ -94,22 +99,97 @@ class NetworkTest(unittest.TestCase):
         interfaces = [{"ifname": network.TUN, "addr_info": [{"local": WORKER, "prefixlen": 32}]},
                       {"ifname": "eth0", "addr_info": [{"local": network.HOST_IP, "prefixlen": 30}]}]
         with patch.object(network.shutil, "which", return_value="/mock"), \
-                patch.object(Path, "exists", return_value=False), patch.object(Path, "read_text", return_value="1"), \
-                patch.object(network, "net_run", return_value=json.dumps(interfaces)), \
+                patch.object(Path, "exists", return_value=False), patch.object(Path, "is_symlink", return_value=False), \
+                patch.object(Path, "read_text", return_value="1"), \
+                patch.object(network, "net_run", side_effect=lambda *args: json.dumps(interfaces if args[-1] == "addr" else [])), \
                 patch.object(network, "tailnet_conflicts", return_value=[]), \
                 patch.object(network, "net_resolvers", return_value=[DNS]), patch.object(network.socket, "socket"):
             self.assertEqual(network.network_preview(request()), [])
             self.assertEqual(len(network.network_preview(dict(request(), purpose="workstation"))), 1)
 
-    def test_failed_start_does_not_take_over_unowned_names(self):
+    def test_specific_routes_and_addresses_reserve_both_links(self):
+        cfg = dict(request(), purpose="workstation")
+        routes = [{"dst": "default"}, {"dst": "128.0.0.0/1"}, {"dst": "169.254.0.0/16", "scope": "link"}]
+        with patch.object(network, "net_run", side_effect=lambda *args: json.dumps(routes)):
+            self.assertEqual(network.link_conflicts(cfg, [], [DNS]), [])
+            for address in (network.TRANSIT, network.WAN_IP):
+                self.assertTrue(network.link_conflicts(cfg, [], [address]))
+                self.assertTrue(network.link_conflicts(dict(cfg, clusterDNS=address), [], [DNS]))
+                routes.append({"table": 52, "dst": address})
+                self.assertTrue(network.link_conflicts(cfg, [], [DNS]))
+                routes.pop()
+            routes.append({"dst": "169.254.232.0/24"})
+            self.assertEqual(network.link_conflicts(request(), [], [DNS]), [])
+            self.assertTrue(network.link_conflicts(cfg, [], [DNS]))
+
+    def test_docker_mapping_and_existing_hooks_block_admission(self):
+        mapping = "-A DOCKER ! -i docker0 -p tcp -m tcp --dport 10250 -j DNAT --to-destination 172.18.0.2:80"
+        with patch.object(network, "net_run") as run:
+            run.return_value = mapping
+            self.assertIn("10250", network.firewall_conflicts(request())[0])
+            run.return_value = mapping.replace("! -i docker0", "-d 192.0.2.9/32")
+            self.assertEqual(network.firewall_conflicts(request()), [])
+            run.return_value = "-A FORWARD -i " + network.LINK + " -j RETURN"
+            self.assertTrue(network.firewall_conflicts(request()))
+
+    def test_dns_switch_updates_bound_inode_and_scoped_set(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(network, "NET_ROOT", Path(directory)), \
+                patch.object(network, "NET_DNS", Path(directory) / "resolv.conf"), patch.object(network, "net_run") as run:
+            resolver = Path(directory) / "host-dns"
+            resolved = Path(directory) / "resolved"
+            resolver.write_text("nameserver 127.0.0.53\nnameserver 100.100.100.100\n")
+            resolved.write_text("nameserver 192.168.0.3\n")
+            self.handle.return_value = 12
+            (network.NET_ROOT / "active-nft").write_text(network.activation_id(12))
+            network.write_dns([DNS])
+            inode = network.NET_DNS.stat().st_ino
+            with patch.object(network, "RESOLV_CONF", (resolver, resolved)):
+                network.network_install(dict(request(), purpose="workstation"))
+                self.assertIn("PathChanged=" + str(resolver), network.network_units()[network.DNS_PATH])
+                network.refresh_dns()
+                self.assertIn(network.NET_GATE, run.call_args.args)
+                self.assertEqual(network.NET_DNS.read_text(), "nameserver 192.168.0.3\n")
+                self.assertIn("192.168.0.3", run.call_args.kwargs["script"])
+                resolver.write_text("nameserver 10.1.1.7\n")
+                run.side_effect = RuntimeError("nft failure")
+                with self.assertRaisesRegex(RuntimeError, "nft failure"):
+                    network.refresh_dns()
+                self.assertEqual(network.NET_DNS.read_text(), "nameserver 192.168.0.3\n")
+                run.side_effect = None
+                network.refresh_dns()
+                self.assertEqual(network.NET_DNS.stat().st_ino, inode)
+                self.assertEqual(network.NET_DNS.read_text(), resolver.read_text())
+                self.assertNotIn("192.168.0.3", run.call_args.kwargs["script"])
+                resolved.unlink()
+                resolver.write_text("nameserver 127.0.0.53\n")
+                with self.assertRaisesRegex(RuntimeError, "DNS"):
+                    network.refresh_dns()
+                self.assertEqual(network.NET_DNS.read_text(), "")
+                self.assertEqual(run.call_args.kwargs["script"], "flush set ip compute_worker resolvers\n")
+
+    def test_replaced_nft_table_is_not_modified_or_removed(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(network, "NET_ROOT", Path(directory)), \
                 patch.object(network, "net_run") as run:
+            self.handle.return_value = 14
+            owner = network.NET_ROOT / "active-nft"
+            owner.write_text(network.activation_id(13))
+            for operation in (network.refresh_dns, lambda: network.network_main(False)):
+                with self.assertRaisesRegex(RuntimeError, "替换"):
+                    operation()
+                self.assertTrue(owner.exists())
+            run.assert_not_called()
+
+    def test_failed_start_does_not_take_over_unowned_names(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(network, "NET_ROOT", Path(directory)), \
+                patch.object(network, "NET_DNS", Path(directory) / "resolv.conf"), \
+                patch.object(network, "net_resolvers", return_value=[DNS]), \
+                patch.object(network, "net_run") as run:
             (network.NET_ROOT / "network.json").write_text(json.dumps(request()))
-            run.side_effect = RuntimeError("occupied")
+            run.side_effect = ["[]", "[]", "", RuntimeError("occupied")]
             with self.assertRaisesRegex(RuntimeError, "occupied"):
                 network.network_main(True)
             network.network_main(False)
-            run.assert_called_once_with("ip", "netns", "add", network.NS)
+            run.assert_called_with("ip", "netns", "add", network.NS)
 
     def test_recycled_uplink_index_from_an_earlier_boot_does_not_authorize_deletion(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(network, "NET_ROOT", Path(directory)), \
@@ -162,7 +242,8 @@ class NetworkTest(unittest.TestCase):
             network.network_update_peers(req)
             run.assert_not_called()
             self.assertEqual(json.loads(path.read_text()), req)
-            (network.NET_ROOT / "active-nft").write_text(network.activation_id())
+            self.handle.return_value = 12
+            (network.NET_ROOT / "active-nft").write_text(network.activation_id(12))
             network.network_update_peers(request())
             run.assert_called_once_with("nft", "-f", "-", script=network.peer_elements(network.peer_addresses(request())))
             self.assertEqual(json.loads(path.read_text()), request())
@@ -183,7 +264,8 @@ class NetworkTest(unittest.TestCase):
             path = network.NET_ROOT / "network.json"
             installed = dict(request(), purpose="workstation")
             path.write_text(json.dumps(installed))
-            (network.NET_ROOT / "active-nft").write_text(network.activation_id())
+            self.handle.return_value = 12
+            (network.NET_ROOT / "active-nft").write_text(network.activation_id(12))
             run.side_effect = ["", "", RuntimeError("host failed"), "", ""]
             new = dict(internalIP="100.64.1.5", tailnetIP="100.64.1.5")
             with self.assertRaisesRegex(RuntimeError, "host failed"):
@@ -201,7 +283,8 @@ class NetworkTest(unittest.TestCase):
                 patch.object(network, "net_run") as run:
             path = network.NET_ROOT / "network.json"
             path.write_text(json.dumps(request()))
-            (network.NET_ROOT / "active-nft").write_text(network.activation_id())
+            self.handle.return_value = 12
+            (network.NET_ROOT / "active-nft").write_text(network.activation_id(12))
             with patch.object(Path, "replace", side_effect=OSError()), self.assertRaises(OSError):
                 network.network_update_peers(dict(request(), peers=request()["peers"][:1]))
             self.assertEqual(run.call_count, 2)

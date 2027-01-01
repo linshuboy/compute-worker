@@ -1,6 +1,6 @@
 # compute-worker
 
-A small Debian package for enrolling a Linux server or workstation as an external Kubernetes worker over Tailscale. The same package handles both roles. It installs two Python modules and a command, with no cluster credentials or bundled container runtime.
+A small Debian package for enrolling a Linux server or workstation as an external Kubernetes worker over Tailscale. The same package handles both roles. It installs three Python modules and a command, with no cluster credentials or bundled container runtime.
 
 ## Scope
 
@@ -15,8 +15,8 @@ Download the Debian package and SHA256SUMS from the [release](https://github.com
 
 ```sh
 sha256sum -c SHA256SUMS
-gh attestation verify compute-worker_1.2.0-1_amd64.deb --repo linshuboy/compute-worker
-sudo dpkg -i compute-worker_1.2.0-1_amd64.deb
+gh attestation verify compute-worker_1.3.0-1_amd64.deb --repo linshuboy/compute-worker
+sudo dpkg -i compute-worker_1.3.0-1_amd64.deb
 ```
 
 Use the standard input of `sudo -n /usr/sbin/compute-worker` from a trusted provisioning client. Each invocation accepts one JSON object. Successful calls print one JSON document, errors go to stderr with a nonzero exit code. Diagnostics and previews are in Chinese. Keep bootstrap credentials out of shell arguments, logs and source control.
@@ -48,13 +48,21 @@ Only enrolled peers can reach the VXLAN, kubelet and health transports. The cont
 
 For membership changes, the cluster owns the `kube-system/compute-worker-peers` ConfigMap and a one-shot notification Job per node. The Job references the ConfigMap, sets no API token, and writes only a wakeup to the dedicated events directory. A systemd path unit activates a one-shot command. It reads the current ConfigMap through the existing local API proxy with the kubelet certificate, checks the node identity and updates peer membership in the relevant namespaces. The Job verifies the acknowledged SHA-256 digest of the nodes JSON. No SSH credentials or persistent agent are needed. Offline nodes need to reconnect before a new authorization set can take effect.
 
+## Host integration
+
+The workstation mount namespace provides its own device tree, including FUSE and, when requested, NVIDIA and associated DRM devices. It omits host input devices, disks and desktop shared memory. The GPU plugin should mount only the required driver files, kubelet device-plugin sockets and the dedicated CDI output directory. A privileged workload still has powerful kernel access. Only enroll into a trusted cluster.
+
+The runtime binds a private JuiceFS cache over /var/jfsCache. Original cache contents and existing directory modes stay on the host. New public mount targets use mode 0755. The worker state and credentials remain private. A systemd path unit watches resolver changes and updates the private DNS file and the nftables resolver set. New forwarding hooks follow existing user rules. Enrollment checks dedicated routes, port conflicts and firewall ownership.
+
 ## Detach
 
 To detach a worker, stop new scheduling, drain workloads and verify that volumes have been safely unmounted. Send previewRemove followed by remove with the same clusterID, nodeId, nodeName and nodeIP. Removal stops the dedicated runtime and deletes its node credentials, images, logs and ephemeral data. The cluster operator must handle Node deletion and revoke access separately. Removing or replacing an enrolled package is blocked until detach completes.
 
+If enrollment is interrupted, repeat the removal request with the same identity. The package tracks its own units, created directories and network resources. A failure before kubelet can start does not require a working CRI for cleanup. After admission, restore access to the dedicated CRI before removing the worker. Do not delete its state file to bypass the package guard.
+
 ## Development
 
-Run `./packaging/test.sh` on a Debian-based build host with Python 3 and dpkg-deb. Tests exercise the installers without enrolling the host. Run [the packet test](tests/network_netns.py) only in a disposable network-isolated container as described in its header. Push a matching version tag, such as `v1.2.0-1`, to test, rebuild, attest and publish the package. The package has its own version, independent of Kubernetes.
+Run `./packaging/test.sh` on a Debian-based build host with Python 3 and dpkg-deb. Tests exercise the installers without enrolling the host. Run [the packet test](tests/network_netns.py) only in a disposable network-isolated container as described in its header. Push a matching version tag, such as `v1.3.0-1`, to test, rebuild, attest and publish the package. The package has its own version, independent of Kubernetes.
 
 ## License
 

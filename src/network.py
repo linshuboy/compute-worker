@@ -3,6 +3,7 @@ import fcntl
 import ipaddress
 import json
 from pathlib import Path
+import shlex
 import shutil
 import socket
 import subprocess
@@ -23,8 +24,11 @@ TAILNET = ipaddress.IPv4Network("100.64.0.0/10")
 PRIVATE = ("0.0.0.0/8", "10.0.0.0/8", str(TAILNET), "127.0.0.0/8", "169.254.0.0/16",
            "172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4")
 NET_ROOT = Path("/var/lib/cluster-elastic")
-NET_UNIT = Path("/etc/systemd/system/cluster-elastic-network.service")
-NET_DNS = Path("/etc/netns") / NS / "resolv.conf"
+NET_UNIT = "cluster-elastic-network.service"
+DNS_PATH = "compute-worker-dns.path"
+DNS_UNIT = "compute-worker-dns.service"
+NET_DNS = NET_ROOT / "resolv.conf"
+RESOLV_CONF = (Path("/etc/resolv.conf"), Path("/run/systemd/resolve/resolv.conf"))
 
 
 def net_run(*cmd, script=None):
@@ -35,14 +39,22 @@ def net_run(*cmd, script=None):
 
 
 def net_resolvers():
-    for path in [Path("/run/systemd/resolve/resolv.conf"), Path("/etc/resolv.conf")]:
-        if path.exists():
-            addresses = [line.split()[1] for line in path.read_text().splitlines()
-                         if line.startswith("nameserver ") and "." in line.split()[1]]
-            usable = [address for address in addresses if not ipaddress.ip_address(address).is_loopback
-                      and ipaddress.ip_address(address) not in TAILNET]
-            if usable:
-                return usable[:3]
+    for path in RESOLV_CONF:
+        if not path.exists():
+            continue
+        usable = []
+        for line in path.read_text().splitlines():
+            fields = line.split()
+            if len(fields) < 2 or fields[0] != "nameserver":
+                continue
+            try:
+                address = ipaddress.IPv4Address(fields[1])
+            except ipaddress.AddressValueError:
+                continue
+            if not (address.is_loopback or address.is_unspecified or address.is_multicast or address in TAILNET):
+                usable.append(str(address))
+        if usable:
+            return usable[:3]
     return []
 
 
@@ -97,33 +109,78 @@ def transport(port):
     return (("udp", port), ("tcp", 10250), ("tcp", 4240))
 
 
+def link_conflicts(req, interfaces, dns):
+    gateways = (GATEWAY, HOST_IP) if workstation(req) else (GATEWAY,)
+    segments = [ipaddress.IPv4Network(f"{ip}/30", strict=False) for ip in gateways]
+    allocations = [ipaddress.IPv4Network((a["local"], a["prefixlen"]), strict=False)
+                   for dev in interfaces for a in dev["addr_info"]]
+    routes = json.loads(net_run("ip", "-j", "-4", "route", "show", "table", "all"))
+    for route in routes:
+        if "dst" not in route or route["dst"] == "default":
+            continue
+        dst = ipaddress.IPv4Network(route["dst"])
+        # Ignore catch-all routes, including the generic IPv4LL on-link route.
+        if dst.prefixlen < 16 or (str(dst) == "169.254.0.0/16" and route.get("scope") == "link"):
+            continue
+        allocations.append(dst)
+    reserved = [ip for ip, _ in peer_addresses(req)] + [req["clusterDNS"], *dns]
+    allocations.extend(ipaddress.IPv4Network(ip) for ip in reserved)
+    return [f"专用互联地址段 {segment} 已被占用" for segment in segments
+            if any(segment.overlaps(net) for net in allocations)]
+
+
+def firewall_conflicts(req):
+    conflicts = []
+    if table_handle() is not None:
+        conflicts.append("节点专用防火墙表已被占用")
+    # Docker can publish ports via DNAT without a listening socket.
+    for line in net_run("iptables-save").splitlines():
+        if not (line.startswith("-A FORWARD ") or line.startswith("-A ") and "-j DNAT " in line):
+            continue
+        rule = shlex.split(line)
+        if rule[1] == "FORWARD" and (LINK in rule or NS in rule):
+            conflicts.append("已有工作节点专用转发规则")
+            break
+        if "--dport" not in rule or "-p" not in rule or "-j DNAT " not in line:
+            continue
+        if "-i" in rule and rule[rule.index("-i") + 1] != TUN and "!" not in rule:
+            continue
+        if "-d" in rule:
+            destination = ipaddress.IPv4Network(rule[rule.index("-d") + 1])
+            if ipaddress.IPv4Address(req["nodeIP"]) not in destination:
+                continue
+        proto = rule[rule.index("-p") + 1]
+        ports = rule[rule.index("--dport") + 1].split(":")
+        for transport_type, port in transport(vxlan_port(req)):
+            if proto == transport_type and int(ports[0]) <= port <= int(ports[-1]):
+                conflicts.append(f"已有端口映射占用 {proto}/{port}")
+    return conflicts
+
+
 def network_preview(req):
     vxlan = vxlan_port(req)
-    missing = [name for name in ("ip", "nft", "iptables", "systemctl", "tailscale") if not shutil.which(name)]
+    missing = [name for name in ("ip", "nft", "iptables", "iptables-save", "systemctl", "tailscale")
+               if not shutil.which(name)]
     if missing:
         return ["缺少 " + "、".join(missing)]
     conflicts = []
-    if any(path.exists() for path in (NET_DNS.parent, NET_UNIT, Path("/run/netns") / NS,
-                                      Path("/sys/class/net") / LINK, Path("/sys/class/net") / PEER)):
+    names = [Path("/etc/netns") / NS, Path("/run/netns") / NS, Path("/sys/class/net") / LINK]
+    if workstation(req):
+        names.extend([Path("/run/netns") / NET_GATE, Path("/etc/netns") / NET_GATE])
+    if any(path.exists() or path.is_symlink() for path in names):
         conflicts.append("节点专用网络名称被占用")
-    if workstation(req) and (Path("/run/netns") / NET_GATE).exists():
-        conflicts.append("专用网关名称已被占用")
-    if table_exists():
-        conflicts.append("节点专用防火墙表已被占用")
+    conflicts.extend(firewall_conflicts(req))
     if Path("/proc/sys/net/ipv4/ip_forward").read_text().strip() != "1":
         conflicts.append("宿主未启用 IPv4 转发")
     interfaces = json.loads(net_run("ip", "-j", "-4", "addr"))
-    local = [a for dev in interfaces for a in dev["addr_info"]]
     if not any(dev["ifname"] == TUN and any(a["local"] == req["nodeIP"] for a in dev["addr_info"])
                for dev in interfaces):
         conflicts.append("工作节点必须使用 tailscale0 的本地 IPv4")
     else:
         conflicts.extend(tailnet_conflicts(req))
-    segments = (GATEWAY, HOST_IP) if workstation(req) else (GATEWAY,)
-    if any(ipaddress.ip_network(f"{a['local']}/{a['prefixlen']}", strict=False).overlaps(
-            ipaddress.ip_network(f"{gateway}/30", strict=False)) for a in local for gateway in segments):
-        conflicts.append("专用互联地址段已被占用")
-    if not net_resolvers():
+    dns = net_resolvers()
+    conflicts.extend(link_conflicts(req, interfaces, dns))
+    if not dns:
         conflicts.append("缺少节点可用的上游 IPv4 DNS")
     for proto, port in transport(vxlan):
         protocol = socket.SOCK_DGRAM if proto == "udp" else socket.SOCK_STREAM
@@ -135,36 +192,72 @@ def network_preview(req):
     return conflicts
 
 
-def network_install(req):
-    vxlan = vxlan_port(req)
-    NET_DNS.parent.mkdir(parents=True)
-    resolvers = net_resolvers()
-    NET_DNS.write_text("".join(f"nameserver {addr}\n" for addr in resolvers))
-    NET_DNS.chmod(0o644)
-    (NET_ROOT / "network.json").write_text(json.dumps({
-        "purpose": req["purpose"], "nodeIP": req["nodeIP"], "peers": req["peers"],
-        "dns": resolvers, "vxlanPort": vxlan,
-    }))
-    NET_UNIT.write_text(f"""[Unit]
+def network_units():
+    tool = "/usr/bin/python3 -I -B /usr/lib/compute-worker/network.py"
+    return {
+        NET_UNIT: f"""[Unit]
 Description=Linux compute network namespace
-Wants=network-online.target
-After=network-online.target docker.service tailscaled.service
+Wants=network-online.target {DNS_PATH}
+After=network-online.target docker.service tailscaled.service {DNS_PATH}
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/bin/python3 -I -B /usr/lib/compute-worker/network.py up
-ExecStopPost=/usr/bin/python3 -I -B /usr/lib/compute-worker/network.py down
-""")
-    NET_UNIT.chmod(0o644)
+ExecStart={tool} up
+ExecStopPost={tool} down
+""",
+        DNS_PATH: f"""[Unit]
+Description=Watch upstream DNS for the compute worker
+PartOf={NET_UNIT}
+[Path]
+PathChanged={RESOLV_CONF[0]}
+PathChanged={RESOLV_CONF[1]}
+""",
+        DNS_UNIT: f"""[Unit]
+Description=Refresh compute worker DNS
+After={NET_UNIT}
+PartOf={NET_UNIT}
+[Service]
+Type=oneshot
+ExecStart={tool} dns
+""",
+    }
+
+
+def network_install(req):
+    (NET_ROOT / "network.json").write_text(json.dumps({
+        "purpose": req["purpose"], "nodeIP": req["nodeIP"], "peers": req["peers"],
+        "clusterDNS": req["clusterDNS"], "vxlanPort": vxlan_port(req),
+    }))
 
 
 def network_remove(req):
-    if NET_UNIT.exists():
-        net_run("systemctl", "stop", NET_UNIT.name)
-        NET_UNIT.unlink()
-    NET_DNS.unlink(missing_ok=True)
-    if NET_DNS.parent.is_dir():
-        NET_DNS.parent.rmdir()
+    # ExecStopPost normally owns teardown. A previous interrupted stop may
+    # leave registered resources behind even though systemd reports inactive.
+    network_main(False)
+
+
+def write_dns(addresses):
+    # The private mount namespace binds this inode for the life of the runtime.
+    NET_DNS.write_text("".join(f"nameserver {addr}\n" for addr in addresses))
+    NET_DNS.chmod(0o644)
+
+
+def refresh_dns():
+    with (NET_ROOT / "network.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        active, _ = registered_table()
+        if not active:
+            return
+        cfg = json.loads((NET_ROOT / "network.json").read_text())
+        addresses = net_resolvers()
+        prefix = ("ip", "netns", "exec", NET_GATE) if workstation(cfg) else ()
+        script = f"flush set ip {TABLE} resolvers\n"
+        if addresses:
+            script += f"add element ip {TABLE} resolvers {{ {', '.join(addresses)} }}\n"
+        net_run(*prefix, "nft", "-f", "-", script=script)
+        write_dns(addresses)
+        if not addresses:
+            raise RuntimeError("缺少节点可用的上游 IPv4 DNS")
 
 
 def bridge_networks():
@@ -183,8 +276,24 @@ HOOKS = [("FORWARD", direction, LINK, "-m", "mark", "--mark", f"{MARK}/{MARK}",
           "-m", "comment", "--comment", NS, "-j", "ACCEPT") for direction in ("-i", "-o")]
 
 
-def table_exists():
-    return f"table ip {TABLE}" in net_run("nft", "list", "tables", "ip").splitlines()
+def table_handle():
+    listing = json.loads(net_run("nft", "-j", "-a", "list", "tables", "ip"))
+    return next((item["table"]["handle"] for item in listing["nftables"]
+                 if item.get("table", {}).get("name") == TABLE), None)
+
+
+def registered_table():
+    owner = NET_ROOT / "active-nft"
+    if not owner.exists():
+        return False, None
+    identity = owner.read_text()
+    if not identity.startswith(activation_id()):
+        return False, None
+    current = table_handle()
+    if current is not None and identity != activation_id(current):
+        raise RuntimeError(f"防火墙表 {TABLE} 已被替换，拒绝接管")
+    # A lost table still leaves two registered forwarding hooks to remove.
+    return True, current
 
 
 def worker_rules(address):
@@ -440,13 +549,16 @@ def network_activate(cfg):
 
 def host_activate(rules):
     net_run("nft", "-f", "-", script=rules)
+    handle = table_handle()
+    if handle is None:
+        raise RuntimeError("专用防火墙表未创建")
     try:
-        (NET_ROOT / "active-nft").write_text(activation_id())
+        (NET_ROOT / "active-nft").write_text(activation_id(handle))
     except OSError:
-        net_run("nft", "delete", "table", "ip", TABLE)
+        net_run("nft", "delete", "table", "ip", "handle", str(handle))
         raise
     for hook in HOOKS:
-        net_run("iptables", "-w", "5", "-I", *hook)
+        net_run("iptables", "-w", "5", "-A", *hook)
 
 
 def network_update_peers(req):
@@ -469,8 +581,7 @@ def update_membership(req):
     staged = path.with_suffix(".tmp")
     try:
         staged.write_text(json.dumps(cfg))
-        owner = NET_ROOT / "active-nft"
-        active = owner.exists() and owner.read_text() == activation_id()
+        active, _ = registered_table()
         if active:
             apply_membership(gateway, peers, current)
         try:
@@ -517,6 +628,7 @@ def network_main(up):
 
 def configure_network(up):
     if not up:
+        active, handle = registered_table()
         link = NET_ROOT / "active-link"
         if link.exists():
             devices = json.loads(net_run("ip", "-j", "link", "show"))
@@ -526,19 +638,24 @@ def configure_network(up):
                     raise RuntimeError(f"专用网络接口 {LINK} 已被替换，拒绝清理")
                 net_run("ip", "link", "del", LINK)
             link.unlink()
-        owner = NET_ROOT / "active-nft"
-        if owner.exists() and owner.read_text() == activation_id():
+        if active:
             for hook in HOOKS:
                 if subprocess.run(["iptables", "-w", "5", "-C", *hook], capture_output=True).returncode == 0:
                     net_run("iptables", "-w", "5", "-D", *hook)
-            if table_exists():
-                net_run("nft", "delete", "table", "ip", TABLE)
-            owner.unlink()
+            if handle is not None:
+                net_run("nft", "delete", "table", "ip", "handle", str(handle))
+            (NET_ROOT / "active-nft").unlink()
         remove_namespace(NET_GATE)
         remove_namespace(NS)
         return
     cfg = json.loads((NET_ROOT / "network.json").read_text())
     address = str(ipaddress.IPv4Address(cfg["nodeIP"]))
+    cfg["dns"] = net_resolvers()
+    interfaces = json.loads(net_run("ip", "-j", "-4", "addr"))
+    conflicts = link_conflicts(cfg, interfaces, cfg["dns"]) + firewall_conflicts(cfg)
+    if conflicts:
+        raise RuntimeError("；".join(conflicts))
+    write_dns(cfg["dns"])
     create_namespace(NS)
     if workstation(cfg):
         gateway_create()
@@ -560,6 +677,10 @@ def configure_network(up):
     network_activate(cfg)
 
 
-if __name__ == "__main__" and sys.argv[1:] in (["up"], ["down"]):
-    network_main(sys.argv[1] == "up")
-    sys.exit(0)
+if __name__ == "__main__":
+    if sys.argv[1:] == ["dns"]:
+        refresh_dns()
+    elif sys.argv[1:] in (["up"], ["down"]):
+        network_main(sys.argv[1] == "up")
+    else:
+        sys.exit("需要指定网络操作 up、down 或 dns")
