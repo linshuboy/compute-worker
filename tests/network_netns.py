@@ -69,6 +69,11 @@ def topology():
         ip(host, "route", "add", "default", "via", LAN)
         run(host, "sysctl", "-qw", "net.ipv4.ip_forward=1")
         run(host, "iptables", "-P", "FORWARD", "DROP")
+        # Tailscale marks incoming forwarded packets before its postrouting
+        # MASQUERADE. The independent gateway must still see the peer address.
+        run(host, "iptables", "-A", "FORWARD", "-i", network.TUN, "-j", "MARK", "--set-xmark", "0x40000/0xff0000")
+        run(host, "iptables", "-A", "FORWARD", "-m", "mark", "--mark", "0x40000/0xff0000", "-j", "ACCEPT")
+        run(host, "iptables", "-t", "nat", "-A", "POSTROUTING", "-m", "mark", "--mark", "0x40000/0xff0000", "-j", "MASQUERADE")
         run(host, "nft", "add", "table", "ip", "unrelated")
         run(host, "nft", "add", "chain", "ip", "unrelated", "retained")
 
@@ -283,7 +288,8 @@ class KernelNetwork(unittest.TestCase):
             self.assertEqual(len(set(counts[node])), 1, counts[node])
             hooks = run(host, "iptables", "-S", "FORWARD").splitlines()
             self.assertEqual(hooks[0], "-P FORWARD DROP")
-            self.assertEqual(len(hooks[1:]), 2)
+            self.assertEqual(hooks[:-2], baseline[host][-1].splitlines())
+            self.assertTrue(all(network.LINK in rule for rule in hooks[-2:]))
             self.assertEqual(self.host_state(host)[:-1], baseline[host][:-1])
             self.assertEqual(Path("/run/netns", WORKER[node] + "-gw").exists(), node in STATIONS)
             print(host, "(cluster, extra host) rules for 1, 4, 204 peers", counts[node])

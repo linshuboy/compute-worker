@@ -326,6 +326,8 @@ def workstation(cfg):
 
 
 def host_rules(cfg):
+    # Keep the original tailnet source through the outer hop. A later
+    # ts-postrouting MASQUERADE would hide it from gateway peer validation.
     address = str(ipaddress.IPv4Address(cfg["nodeIP"]))
     ports = ", ".join(f"{proto} . {port}" for proto, port in transport(vxlan_port(cfg)))
     peers = ", ".join(remote for _, remote in peer_addresses(cfg))
@@ -362,6 +364,7 @@ table ip {TABLE} {{
     }}
     chain outgoing {{
         type nat hook postrouting priority srcnat - 1;
+        iifname "{TUN}" oifname "{LINK}" ip saddr @peers ip daddr {WAN_IP} snat to ip saddr
         iifname "{LINK}" ip saddr {WAN_IP} oifname "{TUN}" snat to {address}
         iifname "{LINK}" ip saddr {WAN_IP} oifname != "{TUN}" masquerade
     }}
@@ -401,7 +404,8 @@ def network_rules(cfg, bridges):
         outgoing = f'iifname "{LINK}" oifname "{WAN}" snat to {WAN_IP}'
     else:
         outgoing = f"""iifname "{LINK}" ip saddr {TRANSIT} oifname "{TUN}" snat to {address}
-        iifname "{LINK}" ip saddr {TRANSIT} oifname != "{TUN}" masquerade"""
+        iifname "{LINK}" ip saddr {TRANSIT} oifname != "{TUN}" masquerade
+        iifname "{TUN}" oifname "{LINK}" ip saddr @peers ip daddr {TRANSIT} snat to ip saddr"""
     # Cilium TC can inject VXLAN after the namespace SNAT hook. Check the
     # uplink itself, including the native node source, before any host ACCEPT.
     return f"""create table ip {TABLE}

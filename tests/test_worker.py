@@ -273,7 +273,7 @@ class WorkerTest(unittest.TestCase):
                 patch.object(worker.devices, "isolate") as isolate, patch.object(worker, "ROOT", Path(directory)):
             worker.save(dict(request(), purpose="workstation"))
             worker.prepare_mounts()
-            isolate.assert_called_once_with(True)
+            isolate.assert_called_once_with(True, worker.RUN)
             self.assertIn(("mount", "--make-rshared", "/var/lib/kubelet"), [call.args for call in run.call_args_list])
             self.assertIn(("mount", "-t", "bpf", "bpf", "/sys/fs/bpf"), [call.args for call in run.call_args_list])
             self.assertIn(("mount", "--bind", worker.DNS, "/etc/resolv.conf"), [call.args for call in run.call_args_list])
@@ -281,7 +281,7 @@ class WorkerTest(unittest.TestCase):
                           [call.args for call in run.call_args_list])
             worker.save(request())
             worker.prepare_mounts()
-            isolate.assert_called_once_with(True)
+            isolate.assert_called_once_with(True, worker.RUN)
 
 
 class LifecycleTest(unittest.TestCase):

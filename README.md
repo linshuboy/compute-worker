@@ -15,8 +15,8 @@ Download the Debian package and SHA256SUMS from the [release](https://github.com
 
 ```sh
 sha256sum -c SHA256SUMS
-gh attestation verify compute-worker_1.3.0-1_amd64.deb --repo linshuboy/compute-worker
-sudo dpkg -i compute-worker_1.3.0-1_amd64.deb
+gh attestation verify compute-worker_1.3.1-1_amd64.deb --repo linshuboy/compute-worker
+sudo dpkg -i compute-worker_1.3.1-1_amd64.deb
 ```
 
 Use the standard input of `sudo -n /usr/sbin/compute-worker` from a trusted provisioning client. Each invocation accepts one JSON object. Successful calls print one JSON document, errors go to stderr with a nonzero exit code. Diagnostics and previews are in Chinese. Keep bootstrap credentials out of shell arguments, logs and source control.
@@ -50,9 +50,9 @@ For membership changes, the cluster owns the `kube-system/compute-worker-peers` 
 
 ## Host integration
 
-The workstation mount namespace provides its own device tree, including FUSE and, when requested, NVIDIA and associated DRM devices. It omits host input devices, disks and desktop shared memory. The GPU plugin should mount only the required driver files, kubelet device-plugin sockets and the dedicated CDI output directory. A privileged workload still has powerful kernel access. Only enroll into a trusted cluster.
+The workstation mount namespace provides its own device tree, including FUSE and, when requested, NVIDIA and associated DRM devices. Its OOM watcher reads the kernel log via a dedicated read-only bind mount. It omits host input devices, disks and desktop shared memory. The GPU plugin should mount only the required driver files, kubelet device-plugin sockets and the dedicated CDI output directory. A privileged workload still has powerful kernel access. Only enroll into a trusted cluster.
 
-The runtime binds a private JuiceFS cache over /var/jfsCache. Original cache contents and existing directory modes stay on the host. New public mount targets use mode 0755. The worker state and credentials remain private. A systemd path unit watches resolver changes and updates the private DNS file and the nftables resolver set. New forwarding hooks follow existing user rules. Enrollment checks dedicated routes, port conflicts and firewall ownership.
+The runtime binds a private JuiceFS cache over /var/jfsCache. Original cache contents and existing directory modes stay on the host. New public mount targets use mode 0755. The worker state and credentials remain private. A systemd path unit watches resolver changes and updates the private DNS file and the nftables resolver set. New forwarding hooks follow existing user rules. A peer-scoped identity SNAT binding at the outer hop keeps Tailscale masquerading from hiding the original sender before peer validation. Enrollment checks dedicated routes, port conflicts and firewall ownership.
 
 ## Detach
 
@@ -62,7 +62,7 @@ If enrollment is interrupted, repeat the removal request with the same identity.
 
 ## Development
 
-Run `./packaging/test.sh` on a Debian-based build host with Python 3 and dpkg-deb. Tests exercise the installers without enrolling the host. Run [the packet test](tests/network_netns.py) only in a disposable network-isolated container as described in its header. Push a matching version tag, such as `v1.3.0-1`, to test, rebuild, attest and publish the package. The package has its own version, independent of Kubernetes.
+Run `./packaging/test.sh` on a Debian-based build host with Python 3 and dpkg-deb. Tests exercise the installers without enrolling the host. Run [the packet test](tests/network_netns.py) only in a disposable network-isolated container as described in its header. Push a matching version tag, such as `v1.3.1-1`, to test, rebuild, attest and publish the package. The package has its own version, independent of Kubernetes.
 
 ## License
 

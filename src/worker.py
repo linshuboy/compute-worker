@@ -282,7 +282,7 @@ def unmount():
 def prepare_mounts():
     state = json.loads((ROOT / "state.json").read_text())
     if state["purpose"] == "workstation":
-        devices.isolate(state["gpu"])
+        devices.isolate(state["gpu"], RUN)
     for relative, path in BINDINGS.items():
         run("mount", "--bind", ROOT / relative, path)
     run("mount", "--make-rshared", "/var/lib/kubelet")

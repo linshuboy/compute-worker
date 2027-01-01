@@ -24,7 +24,7 @@ def device_names(gpu, dev=Path("/dev"), drm=Path("/sys/class/drm")):
                     yield f"dri/{node.name}"
 
 
-def isolate(gpu):
+def isolate(gpu, runtime):
     # Never cover PID 1's /dev, even if the internal command is run by hand.
     if os.path.samefile("/proc/self/ns/mnt", "/proc/1/ns/mnt"):
         raise RuntimeError("设备隔离需要独立挂载命名空间")
@@ -37,9 +37,16 @@ def isolate(gpu):
             if not stat.S_ISCHR(info.st_mode):
                 raise RuntimeError(f"需要字符设备 {path}")
             nodes[path] = info
+    # Kubelet opens kmsg for its OOM watcher. Keep the real character device
+    # outside the /dev tree that containerd enumerates for privileged pods.
+    kmsg = runtime / "kmsg"
+    kmsg.touch(mode=0o600, exist_ok=True)
+    subprocess.run(["mount", "--bind", "/dev/kmsg", kmsg], check=True)
+    subprocess.run(["mount", "-o", "remount,bind,ro", kmsg], check=True)
     # Private tmpfs contains no physical disks, input devices, host terminals
     # or shared-memory files. Device numbers come from the running kernel.
     subprocess.run(["mount", "-t", "tmpfs", "-o", "mode=755,nosuid,noexec", "tmpfs", dev], check=True)
+    (dev / "kmsg").symlink_to(kmsg)
     for path, info in nodes.items():
         if path.parent != dev:
             path.parent.mkdir(exist_ok=True)
