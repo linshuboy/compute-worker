@@ -15,8 +15,8 @@ Download the Debian package and SHA256SUMS from the [release](https://github.com
 
 ```sh
 sha256sum -c SHA256SUMS
-gh attestation verify compute-worker_2027.1.19_amd64.deb --repo linshuboy/compute-worker
-sudo dpkg -i compute-worker_2027.1.19_amd64.deb
+gh attestation verify compute-worker_2027.1.20_amd64.deb --repo linshuboy/compute-worker
+sudo dpkg -i compute-worker_2027.1.20_amd64.deb
 ```
 
 Use the standard input of `sudo -n /usr/sbin/compute-worker` from a trusted provisioning client. Each invocation accepts one JSON object. Successful calls print one JSON document, errors go to stderr with a nonzero exit code. Diagnostics and previews are in Chinese. Keep bootstrap credentials out of shell arguments, logs and source control.
@@ -54,6 +54,20 @@ The workstation mount namespace provides its own device tree, including FUSE and
 
 The runtime binds a private JuiceFS cache over /var/jfsCache. Original cache contents and existing directory modes stay on the host. New public mount targets use mode 0755. The worker state and credentials remain private. A systemd path unit watches resolver changes and updates the private DNS file and the nftables resolver set. New forwarding hooks follow existing user rules. A peer-scoped identity SNAT binding at the outer hop keeps Tailscale masquerading from hiding the original sender before peer validation. Enrollment checks dedicated routes, port conflicts and firewall ownership.
 
+## Workstation disk protection and GPU status
+
+The workstation uses available bytes on the volume holding `/var/lib/cluster-elastic`. On a 468 GiB or larger volume it warns at 40 GiB, pauses new scheduling at 30 GiB, and permits scheduling again above 35 GiB once DiskPressure clears. Smaller volumes scale all four limits by the rounded-up capacity in GiB divided by 468. The dedicated kubelet reclaims unused Worker images at 85% use on the reference disk, targeting 80%. A higher free-space warning can trigger earlier collection. At less than 20 GiB available, native hard eviction can terminate pods if reclamation is insufficient. CPU, memory, inode and server defaults remain in effect. Node and image filesystem eviction signals use kubelet's native filesystem accounting.
+
+Root can set all four workstation limits in `/var/lib/cluster-elastic/disk-policy.json`. For example:
+
+```json
+{"warningGiB":40,"pauseGiB":30,"hardGiB":20,"resumeGiB":35}
+```
+
+Run `sudo compute-worker disk-policy` to apply a change. Delete the override and run the command to recalculate defaults. A changed kubelet configuration requires a restart of only the enrolled kubelet, also during managed upgrade. The separate runtime keeps running. The hard threshold applies immediately to existing workloads.
+
+A systemd one-shot checks disk space and GPU availability at startup and at one-minute intervals. Driver module and library changes also trigger it. A private device snapshot missing a recovered GPU requires drained repair. The health check only reports the problem. Using the current kubelet certificate and the existing API proxy, it updates changed `compute.cluster.io/` disk and GPU labels, boot ID, driver versions and workstation thresholds on its own Node. A server follows native DiskPressure. A probe failure leaves the driver, host and running workloads alone.
+
 ## Recovery and delegated maintenance
 
 After enrollment, systemd starts the worker at boot. The recovery unit checks its registered identity, network, devices, runtime and kubelet on service failure, at boot and on dependency events. Retries are bounded. A late NVIDIA driver can require a drained rebuild of the private device view. Resolve missing host prerequisites on the host. Recovery never replaces the host driver or restarts the user’s Docker or SSH service.
@@ -72,7 +86,7 @@ If enrollment is interrupted, repeat the removal request with the same identity.
 
 ## Development
 
-Run `./packaging/test.sh` on a Debian-based build host with Python 3 and dpkg-deb. Tests exercise the installers without enrolling the host. Run [the packet test](tests/network_netns.py) only in a disposable network-isolated container as described in its header. Push a matching version tag, such as `v2027.1.19`, to test, rebuild, attest and publish the package. The package has its own version, independent of Kubernetes.
+Run `./packaging/test.sh` on a Debian-based build host with Python 3 and dpkg-deb. Tests exercise the installers without enrolling the host. Run [the packet test](tests/network_netns.py) only in a disposable network-isolated container as described in its header. Push a matching version tag, such as `v2027.1.20`, to test, rebuild, attest and publish the package. The package has its own version, independent of Kubernetes.
 
 ## License
 

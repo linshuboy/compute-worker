@@ -17,6 +17,7 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import worker
 import recovery
+import health
 import network
 
 KEYS = Path("/root/.ssh/authorized_keys")
@@ -253,8 +254,10 @@ def main():
         if worker.run("dpkg-query", "-W", "-f=${Version}", "compute-worker") != transaction["version"]:
             raise RuntimeError("升级后的接入包版本不一致")
         recovery.rewrite_units()
-        recovery.restore_runtime()
         state = recovery.enrollment()
+        health.apply_disk(state)
+        recovery.restore_runtime()
+        worker.run("systemctl", "start", *health.triggers(state))
         state["packageSHA256"] = transaction["sha256"]
         worker.save(state)
         PENDING.unlink()

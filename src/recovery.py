@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 
 import devices
+import health
 import network
 import worker as w
 
@@ -307,7 +308,8 @@ def diagnose():
                 raise RuntimeError(f"{unit} 未启用")
 
     def services():
-        monitored = (w.NETWORK, w.MOUNTS, w.SOCKET, w.RUNTIME, w.KUBELET, w.PEER_PATH, network.DNS_PATH, TIMER, WATCH)
+        monitored = (w.NETWORK, w.MOUNTS, w.SOCKET, w.RUNTIME, w.KUBELET, w.PEER_PATH, network.DNS_PATH, TIMER, WATCH,
+                     *health.triggers(state))
         missing = [unit for unit in monitored if not (w.SYSTEM / unit).exists() or not active(unit)]
         if missing:
             raise RuntimeError("未启动 " + "、".join(missing))
@@ -316,7 +318,15 @@ def diagnose():
     probe("kernel", "运行内核、cgroup 和转发", check_kernel)
     probe("tailscale", "Tailscale 身份与路由", lambda: check_tunnel(state))
     if state["gpu"]:
-        probe("gpu", "NVIDIA 驱动与设备", lambda: devices.require_devices(True))
+        def check_gpu():
+            status, kernel, library = health.gpu_status(state)
+            if status == "version-mismatch":
+                raise RuntimeError(f"NVIDIA 内核模块 {kernel} 与 NVML {library} 版本不一致")
+            if status == "mount-required":
+                raise RuntimeError("宿主 GPU 可用，专用设备挂载缺失，请先排空再修复")
+            if status == "unavailable":
+                raise RuntimeError("NVIDIA 设备、NVML 或 nvidia-smi 检查失败")
+        probe("gpu", "NVIDIA 驱动与设备", check_gpu)
     probe("services", "专用服务", services, True)
     drain = False
     for key, label, unit, operation in (

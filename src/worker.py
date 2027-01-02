@@ -24,6 +24,7 @@ import devices
 if __name__ == "__main__":
     sys.modules["worker"] = sys.modules[__name__]
 import recovery
+import health
 
 PACKAGE = Path("/usr/lib/compute-worker")
 ROOT = Path("/var/lib/cluster-elastic")
@@ -388,6 +389,7 @@ RestartSec=5
         labels += ",compute.cluster.io/gpu=true"
     result = {
         **recovery.boot_units(req["gpu"]),
+        **health.units(req["gpu"]),
         **peer_units(),
         **network.network_units(),
         SLICE: f"""[Unit]
@@ -431,6 +433,7 @@ KillMode=process
 ExecStart={mount_ns} {ROOT}/bin/containerd --config {ROOT}/runtime.toml
 """,
         KUBELET: f"""[Unit]
+Wants={" ".join(health.triggers(req))}
 Requires={SOCKET} {RUNTIME}
 After={SOCKET} {RUNTIME}
 Requires={MOUNTS}
@@ -495,7 +498,7 @@ def install(req, info):
         stage(ROOT, req["purpose"])
         write(ROOT / "ca.crt", ca)
         write(ROOT / "bootstrap", req["bootstrapKubeconfig"])
-        write(ROOT / "kubelet.json", json.dumps(kubelet_config(req, info)))
+        health.install_config(req, kubelet_config(req, info))
         write(ROOT / "runtime.toml", runtime_config())
         for name, config in units(req).items():
             with tempfile.NamedTemporaryFile(dir=SYSTEM) as unit:
@@ -516,6 +519,7 @@ def install(req, info):
         wait_certificate()
         (ROOT / "bootstrap").unlink()
         run("systemctl", "enable", "--now", recovery.TIMER, recovery.WATCH)
+        run("systemctl", "start", "--no-block", health.SERVICE)
     except Exception as failure:
         (ROOT / "bootstrap").unlink(missing_ok=True)
         try:
@@ -712,6 +716,16 @@ def main():
                 recovery.recover()
             finally:
                 os.close(lock)
+        elif sys.argv[1:] == ["health"]:
+            health.publish(recovery.enrollment())
+        elif sys.argv[1:] == ["disk-policy"]:
+            lock = os.open("/run", os.O_RDONLY | os.O_DIRECTORY)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            state = recovery.enrollment()
+            if not network.workstation(state):
+                raise RuntimeError("磁盘保护策略只适用于工作机")
+            health.apply_disk(state)
+            run("systemctl", "start", health.SERVICE)
         elif sys.argv[1:] == ["peers"]:
             refresh_peers()
         elif sys.argv[1:] == ["mounts"]:
